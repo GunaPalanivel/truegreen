@@ -28,10 +28,12 @@ _SAFE_CHILD_ENV_KEYS = frozenset(
         "GOMODCACHE",
         "GOCACHE",
         "NODE_PATH",
+        "PYTHONUSERBASE",
         "LANG",
         "LC_ALL",
     }
 )
+_WINDOWS_CHILD_ENV_KEYS = frozenset({"APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC"})
 
 
 @dataclass(frozen=True)
@@ -186,12 +188,17 @@ def build_child_env(
     tmp_root: Path,
     extra: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
+    allowed = (
+        _SAFE_CHILD_ENV_KEYS | _WINDOWS_CHILD_ENV_KEYS
+        if os.name == "nt"
+        else _SAFE_CHILD_ENV_KEYS
+    )
     out: dict[str, str] = {}
     for key, value in base_env.items():
         upper = key.upper()
         if upper.startswith("CHECKMATE_"):
             continue
-        if upper in _SAFE_CHILD_ENV_KEYS:
+        if upper in allowed:
             out[key] = value
     out["TMPDIR"] = str(tmp_root)
     out["CI"] = "true"
