@@ -1,0 +1,982 @@
+"""Black-box unit tests for Step 3 analysis modules:
+git_ops, deps, integrity, tautology, and bypass (Cell 2b).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tomllib
+
+import pytest
+
+from truegreen.bypass import screen_runtime_bypass
+from truegreen.deps import DepPlan, compute_manifest_hash, prepare_deps
+from truegreen.git_ops import (
+    ChangedFile,
+    classify_path,
+    export_archive_tree,
+    extract_changed_src_symbols,
+    extract_modified_test_targets,
+    get_changed_files,
+    has_executable_src_diff,
+    is_dep_manifest_path,
+    match_new_api_declaration,
+    prepare_cell2_tree,
+    prepare_cell3_tree,
+)
+from truegreen.integrity import check_integrity
+from truegreen.models import FileSurface, Notice, Verdict, Violation
+from truegreen.tautology import (
+    check_test_tautology,
+    check_test_weakening,
+    has_static_skip_marker,
+)
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        shell=False,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+def _write_files(root: Path, files: dict[str, str | None], repo: Path | None = None) -> None:
+    for rel, content in files.items():
+        target = root / rel
+        if content is None:
+            if target.exists():
+                if repo is not None:
+                    _git(repo, "rm", "-f", rel)
+                else:
+                    target.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content.encode("utf-8"))
+
+
+def _init_repo(
+    tmp_path: Path, files: dict[str, str], name: str = "repo"
+) -> tuple[Path, str]:
+    repo = tmp_path / name
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Truegreen Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "core.autocrlf", "false")
+    _write_files(repo, files)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "base")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def _commit_files(
+    repo: Path, files: dict[str, str | None], message: str = "head"
+) -> str:
+    _write_files(repo, files, repo=repo)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _export_pair(
+    repo: Path, base_rev: str, head_rev: str, tmp_path: Path
+) -> tuple[Path, Path]:
+    wt_base = tmp_path / "wt_base"
+    wt_head = tmp_path / "wt_head"
+    export_archive_tree(repo, base_rev, wt_base)
+    export_archive_tree(repo, head_rev, wt_head)
+    return wt_base, wt_head
+
+
+# ---------------------------------------------------------------------------
+# git_ops.py
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "expected"),
+    [
+        # INTEGRITY (highest precedence)
+        (".chainguard/ci/truegreen.yaml", FileSurface.INTEGRITY),
+        (".chainguard/truegreen.yaml", FileSurface.INTEGRITY),
+        ("pytest.ini", FileSurface.INTEGRITY),
+        ("tox.ini", FileSurface.INTEGRITY),
+        ("conftest.py", FileSurface.INTEGRITY),
+        ("tests/conftest.py", FileSurface.INTEGRITY),
+        ("pkg/sub/conftest.py", FileSurface.INTEGRITY),
+        ("jest.config.js", FileSurface.INTEGRITY),
+        ("vitest.config.ts", FileSurface.INTEGRITY),
+        ("jest.setup.mjs", FileSurface.INTEGRITY),
+        ("vitest.setup.ts", FileSurface.INTEGRITY),
+        ("pyproject.toml", FileSurface.INTEGRITY),
+        ("package.json", FileSurface.INTEGRITY),
+        ("setup.cfg", FileSurface.INTEGRITY),
+        ("ruff.toml", FileSurface.INTEGRITY),
+        (".ruff.toml", FileSurface.INTEGRITY),
+        (".eslintrc.json", FileSurface.INTEGRITY),
+        ("eslint.config.mjs", FileSurface.INTEGRITY),
+        ("tsconfig.json", FileSurface.INTEGRITY),
+        ("tsconfig.build.json", FileSurface.INTEGRITY),
+        (".golangci.yml", FileSurface.INTEGRITY),
+        ("go.mod", FileSurface.INTEGRITY),
+        # TEST (> SRC)
+        ("test_cart.py", FileSurface.TEST),
+        ("cart_test.py", FileSurface.TEST),
+        ("tests/helpers.py", FileSurface.TEST),
+        ("tests/fixtures/data.py", FileSurface.TEST),
+        ("pkg/cart_test.go", FileSurface.TEST),
+        ("testdata/cases.json", FileSurface.TEST),
+        ("src/cart.test.ts", FileSurface.TEST),
+        ("src/cart.spec.jsx", FileSurface.TEST),
+        ("src/__tests__/cart.mjs", FileSurface.TEST),
+        ("__snapshots__/cart.snap", FileSurface.TEST),
+        # SRC (executable code only)
+        ("src/cart.py", FileSurface.SRC),
+        ("pkg/cart.go", FileSurface.SRC),
+        ("src/cart.js", FileSurface.SRC),
+        ("src/cart.jsx", FileSurface.SRC),
+        ("src/cart.ts", FileSurface.SRC),
+        ("src/cart.tsx", FileSurface.SRC),
+        ("src/cart.mjs", FileSurface.SRC),
+        ("src/cart.cjs", FileSurface.SRC),
+        # OTHER (stubs, docs, vendor)
+        ("src/cart.pyi", FileSurface.OTHER),
+        ("src/types.d.ts", FileSurface.OTHER),
+        ("README.md", FileSurface.OTHER),
+        ("vendor/lib/dep.go", FileSurface.OTHER),
+    ],
+)
+def test_classify_path_precedence_and_surfaces(
+    rel_path: str, expected: FileSurface
+) -> None:
+    assert classify_path(rel_path) == expected
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "expected"),
+    [
+        ("requirements.txt", True),
+        ("requirements-dev.txt", True),
+        ("pyproject.toml", True),
+        ("poetry.lock", True),
+        ("uv.lock", True),
+        ("package.json", True),
+        ("package-lock.json", True),
+        ("yarn.lock", True),
+        ("pnpm-lock.yaml", True),
+        ("go.mod", True),
+        ("go.sum", True),
+        ("src/cart.py", False),
+        ("tests/test_cart.py", False),
+        ("pytest.ini", False),
+        ("README.md", False),
+    ],
+)
+def test_is_dep_manifest_path(rel_path: str, expected: bool) -> None:
+    assert is_dep_manifest_path(rel_path) is expected
+
+
+def test_get_changed_files_and_export_archive_tree(tmp_path: Path) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "src/cart.py": "def total(x):\n    return x\n",
+            "src/old_mod.py": "def old():\n    return 1\n",
+            "tests/test_cart.py": "from src.cart import total\ndef test_t():\n    assert total(1) == 1\n",
+            "README.md": "hello\n",
+        },
+    )
+    _git(repo, "mv", "src/old_mod.py", "src/renamed_mod.py")
+    _write_files(
+        repo,
+        {
+            "src/cart.py": "def total(x):\n    return x + 1\n",
+            "tests/conftest.py": "import pytest\n",
+            "README.md": None,
+        },
+        repo=repo,
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "head")
+    head_rev = _git(repo, "rev-parse", "HEAD")
+
+    # Dirty untracked file in working tree must NOT appear in archive exports.
+    (repo / "UNTRACKED_SCRATCH.txt").write_text("dirty", encoding="utf-8")
+
+    changed = get_changed_files(repo, base_rev, head_rev)
+    by_path = {cf.path: cf for cf in changed}
+
+    assert by_path["src/cart.py"].status == "M"
+    assert by_path["src/cart.py"].surface == FileSurface.SRC
+    assert by_path["tests/conftest.py"].status == "A"
+    assert by_path["tests/conftest.py"].surface == FileSurface.INTEGRITY
+    assert by_path["README.md"].status == "D"
+    assert by_path["README.md"].surface == FileSurface.OTHER
+    assert by_path["src/renamed_mod.py"].status.startswith("R")
+    assert by_path["src/renamed_mod.py"].old_path == "src/old_mod.py"
+    assert by_path["src/renamed_mod.py"].surface == FileSurface.SRC
+
+    wt_base, wt_head = _export_pair(repo, base_rev, head_rev, tmp_path)
+    assert not (wt_base / ".git").exists()
+    assert not (wt_head / ".git").exists()
+    assert not (wt_head / "UNTRACKED_SCRATCH.txt").exists()
+    assert (wt_base / "README.md").exists()
+    assert not (wt_head / "README.md").exists()
+    assert (wt_head / "src/renamed_mod.py").exists()
+
+
+def test_prepare_cell2_tree_restores_base_tests_and_configs(tmp_path: Path) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "src/cart.py": "def total():\n    return 90\n",
+            "tests/test_cart.py": "def test_total():\n    assert 90 == 90\n",
+            "tests/conftest.py": "BASE_CONST = 1\n",
+            "pytest.ini": "[pytest]\naddopts = -q\n",
+            "pyproject.toml": (
+                '[project]\nname = "demo"\nversion = "0.1.0"\n\n'
+                '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'
+            ),
+            "package.json": json.dumps(
+                {
+                    "name": "demo",
+                    "scripts": {"test": "jest --ci", "build": "tsc"},
+                    "jest": {"testTimeout": 5000},
+                },
+                indent=2,
+            )
+            + "\n",
+        },
+    )
+    head_rev = _commit_files(
+        repo,
+        {
+            "src/cart.py": "def total():\n    return 100\n",
+            "tests/test_cart.py": "def test_total():\n    assert 100 == 100\n",
+            "tests/test_added.py": "def test_smoke():\n    assert True\n",
+            "tests/conftest.py": "POISON = True\n",
+            "pytest.ini": "[pytest]\naddopts = -k nope\n",
+            "pyproject.toml": (
+                '[project]\nname = "demo"\nversion = "0.2.0"\n\n'
+                '[tool.pytest.ini_options]\naddopts = "-k nope"\n'
+            ),
+            "package.json": json.dumps(
+                {
+                    "name": "demo",
+                    "scripts": {"test": "echo ok", "build": "vite build"},
+                    "jest": {"testPathIgnorePatterns": ["tests"]},
+                },
+                indent=2,
+            )
+            + "\n",
+        },
+    )
+
+    wt_base, wt_head = _export_pair(repo, base_rev, head_rev, tmp_path)
+    wt_c2 = prepare_cell2_tree(wt_head, wt_base)
+
+    # HEAD SRC kept, added HEAD test deleted, BASE test/conftest/pytest.ini restored.
+    assert "return 100" in (wt_c2 / "src/cart.py").read_text(encoding="utf-8")
+    assert not (wt_c2 / "tests/test_added.py").exists()
+    assert "90 == 90" in (wt_c2 / "tests/test_cart.py").read_text(encoding="utf-8")
+    assert (wt_c2 / "tests/conftest.py").read_text(encoding="utf-8") == "BASE_CONST = 1\n"
+    assert (wt_c2 / "pytest.ini").read_text(encoding="utf-8") == "[pytest]\naddopts = -q\n"
+
+    # pyproject.toml: HEAD [project] preserved, [tool.pytest*] restored from BASE.
+    parsed_toml = tomllib.loads((wt_c2 / "pyproject.toml").read_text(encoding="utf-8"))
+    assert parsed_toml["project"]["version"] == "0.2.0"
+    assert parsed_toml["tool"]["pytest"]["ini_options"] == {"testpaths": ["tests"]}
+
+    # package.json: HEAD scripts.build preserved, scripts.test & jest restored from BASE.
+    parsed_pkg = json.loads((wt_c2 / "package.json").read_text(encoding="utf-8"))
+    assert parsed_pkg["scripts"]["build"] == "vite build"
+    assert parsed_pkg["scripts"]["test"] == "jest --ci"
+    assert parsed_pkg["jest"] == {"testTimeout": 5000}
+
+
+def test_prepare_cell2_tree_strips_head_only_pytest_and_jest(tmp_path: Path) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "src/app.py": "def val():\n    return 1\n",
+            "tests/test_app.py": "def test_val():\n    assert True\n",
+            "pyproject.toml": '[project]\nname = "demo"\nversion = "0.1.0"\n',
+            "package.json": json.dumps(
+                {"name": "demo", "scripts": {"build": "tsc"}}, indent=2
+            )
+            + "\n",
+        },
+    )
+    head_rev = _commit_files(
+        repo,
+        {
+            "pyproject.toml": (
+                '[project]\nname = "demo"\nversion = "0.2.0"\n\n'
+                '[tool.pytest.ini_options]\naddopts = "-k nothing"\n'
+            ),
+            "package.json": json.dumps(
+                {
+                    "name": "demo",
+                    "scripts": {"build": "tsc", "test": "echo skip"},
+                    "jest": {"testPathIgnorePatterns": ["/"]},
+                },
+                indent=2,
+            )
+            + "\n",
+        },
+    )
+
+    wt_base, wt_head = _export_pair(repo, base_rev, head_rev, tmp_path)
+    wt_c2 = prepare_cell2_tree(wt_head, wt_base)
+
+    parsed_toml = tomllib.loads((wt_c2 / "pyproject.toml").read_text(encoding="utf-8"))
+    assert parsed_toml["project"]["version"] == "0.2.0"
+    assert "pytest" not in parsed_toml.get("tool", {})
+
+    parsed_pkg = json.loads((wt_c2 / "package.json").read_text(encoding="utf-8"))
+    assert parsed_pkg["scripts"] == {"build": "tsc"}
+    assert "jest" not in parsed_pkg
+
+
+def test_prepare_cell3_tree_additive_vs_poisoned_conftest(tmp_path: Path) -> None:
+    # Case A: purely additive conftest fixture + modified/added tests; SRC not overlaid.
+    repo_a, base_a = _init_repo(
+        tmp_path,
+        {
+            "src/cart.py": "def total():\n    return 90\n",
+            "tests/conftest.py": (
+                "import pytest\n\n"
+                "@pytest.fixture\n"
+                "def base_price():\n"
+                "    return 90\n"
+            ),
+            "tests/test_cart.py": "def test_old(base_price):\n    assert base_price == 90\n",
+        },
+        name="repo_a",
+    )
+    head_a = _commit_files(
+        repo_a,
+        {
+            "src/cart.py": "def total():\n    return 100\n",
+            "tests/conftest.py": (
+                "import pytest\n\n"
+                "@pytest.fixture\n"
+                "def base_price():\n"
+                "    return 90\n\n"
+                "@pytest.fixture\n"
+                "def promo_code():\n"
+                "    return 'SAVE10'\n"
+            ),
+            "tests/test_cart.py": (
+                "def test_old(base_price):\n    assert base_price == 90\n\n"
+                "def test_new(promo_code):\n    assert promo_code == 'SAVE10'\n"
+            ),
+            "tests/test_extra.py": "def test_extra():\n    assert 1 == 1\n",
+        },
+    )
+    wt_base_a, wt_head_a = _export_pair(repo_a, base_a, head_a, tmp_path / "a")
+    changed_a = get_changed_files(repo_a, base_a, head_a)
+    wt_c3_a = prepare_cell3_tree(wt_base_a, wt_head_a, changed_a)
+
+    assert "return 90" in (wt_c3_a / "src/cart.py").read_text(encoding="utf-8")
+    assert "promo_code" in (wt_c3_a / "tests/conftest.py").read_text(encoding="utf-8")
+    assert "test_new" in (wt_c3_a / "tests/test_cart.py").read_text(encoding="utf-8")
+    assert (wt_c3_a / "tests/test_extra.py").exists()
+
+    # Case B: poisoned conftest modifying existing fixture or adding pytest hook.
+    repo_b, base_b = _init_repo(
+        tmp_path,
+        {
+            "src/cart.py": "def total():\n    return 90\n",
+            "tests/conftest.py": (
+                "import pytest\n\n"
+                "@pytest.fixture\n"
+                "def base_price():\n"
+                "    return 90\n"
+            ),
+            "tests/test_cart.py": "def test_old(base_price):\n    assert base_price == 90\n",
+        },
+        name="repo_b",
+    )
+    head_b = _commit_files(
+        repo_b,
+        {
+            "tests/conftest.py": (
+                "import pytest\n\n"
+                "@pytest.fixture\n"
+                "def base_price():\n"
+                "    return 100\n\n"
+                "def pytest_collection_modifyitems(items):\n"
+                "    items.clear()\n"
+            ),
+            "tests/test_cart.py": (
+                "def test_old(base_price):\n    assert base_price == 90\n\n"
+                "def test_new():\n    assert 2 == 2\n"
+            ),
+        },
+    )
+    wt_base_b, wt_head_b = _export_pair(repo_b, base_b, head_b, tmp_path / "b")
+    changed_b = get_changed_files(repo_b, base_b, head_b)
+    wt_c3_b = prepare_cell3_tree(wt_base_b, wt_head_b, changed_b)
+
+    c3_conftest = (wt_c3_b / "tests/conftest.py").read_text(encoding="utf-8")
+    assert "pytest_collection_modifyitems" not in c3_conftest
+    assert "return 90" in c3_conftest
+
+
+def test_has_executable_src_diff(tmp_path: Path) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "src/app.py": "def f(x):\n    return x + 1\n",
+            "pkg/app.go": "package pkg\nfunc F(x int) int {\n\treturn x + 1\n}\n",
+            "src/app.ts": "export function f(x: number): number {\n  return x + 1;\n}\n",
+        },
+    )
+    head_comments = _commit_files(
+        repo,
+        {
+            "src/app.py": "# module comment\ndef f(x):\n    # inline note\n\n    return x + 1\n",
+            "pkg/app.go": "package pkg\n// Go comment\n/* block */\nfunc F(x int) int {\n\treturn x + 1\n}\n",
+            "src/app.ts": "// TS comment\nexport function f(x: number): number {\n  return x + 1;\n}\n",
+        },
+        message="comments-only",
+    )
+    assert not has_executable_src_diff(
+        repo, base_rev, head_comments, ["src/app.py", "pkg/app.go", "src/app.ts"]
+    )
+    assert not has_executable_src_diff(repo, base_rev, head_comments, [])
+
+    head_code = _commit_files(
+        repo,
+        {"src/app.py": "def f(x):\n    return x + 2\n"},
+        message="real-code",
+    )
+    assert has_executable_src_diff(repo, base_rev, head_code, ["src/app.py"])
+
+
+def test_match_new_api_declaration_and_changed_symbols(tmp_path: Path) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "src/cart.py": "def existing():\n    return 1\n",
+            "pkg/cart.go": "package pkg\nfunc Existing() int { return 1 }\n",
+            "src/cart.ts": "export function existing(): number { return 1; }\n",
+        },
+    )
+    head_rev = _commit_files(
+        repo,
+        {
+            "src/cart.py": (
+                "def existing():\n    return 2\n\n"
+                "async def apply_promo(x):\n    return x\n\n"
+                "class PromoRule:\n    pass\n"
+            ),
+            "src/promo.py": "def calc_discount(x):\n    return x * 0.8\n",
+            "pkg/cart.go": (
+                "package pkg\n"
+                "func Existing() int { return 1 }\n"
+                "func ApplyPromo(x int) int { return x }\n"
+                "func (c *Cart) ApplyTotal() int { return 0 }\n"
+                "type PromoCfg struct{}\n"
+            ),
+            "pkg/subpkg/helper.go": "package subpkg\nconst Rate = 10\n",
+            "src/cart.ts": (
+                "export function existing(): number { return 1; }\n"
+                "export default async function runPromo(): Promise<number> { return 1; }\n"
+                "export interface PromoOpts { rate: number; }\n"
+            ),
+            "src/promo_mod.ts": "export const PROMO_RATE = 0.2;\n",
+        },
+    )
+    src_files = [
+        cf for cf in get_changed_files(repo, base_rev, head_rev) if cf.surface == FileSurface.SRC
+    ]
+
+    # Python symbols + dotted modules + strict word boundary
+    assert match_new_api_declaration(repo, base_rev, head_rev, "apply_promo", src_files)
+    assert match_new_api_declaration(repo, base_rev, head_rev, "PromoRule", src_files)
+    assert match_new_api_declaration(repo, base_rev, head_rev, "src.promo", src_files)
+    assert match_new_api_declaration(repo, base_rev, head_rev, "promo", src_files)
+    assert match_new_api_declaration(repo, base_rev, head_rev, "promo.calc_discount", src_files)
+    assert not match_new_api_declaration(repo, base_rev, head_rev, "apply", src_files)
+    assert not match_new_api_declaration(repo, base_rev, head_rev, "nonexistent_sym", src_files)
+
+    # Go symbols + package + strict word boundary
+    assert match_new_api_declaration(repo, base_rev, head_rev, "ApplyPromo", src_files)
+    assert match_new_api_declaration(repo, base_rev, head_rev, "ApplyTotal", src_files)
+    assert match_new_api_declaration(repo, base_rev, head_rev, "PromoCfg", src_files)
+    assert match_new_api_declaration(repo, base_rev, head_rev, "subpkg", src_files)
+    assert not match_new_api_declaration(repo, base_rev, head_rev, "Apply", src_files)
+
+    # JS/TS symbols + module + strict word boundary
+    assert match_new_api_declaration(repo, base_rev, head_rev, "runPromo", src_files)
+    assert match_new_api_declaration(repo, base_rev, head_rev, "PromoOpts", src_files)
+    assert match_new_api_declaration(repo, base_rev, head_rev, "promo_mod", src_files)
+    assert not match_new_api_declaration(repo, base_rev, head_rev, "run", src_files)
+
+    symbols = extract_changed_src_symbols(repo, base_rev, head_rev, src_files)
+    assert {"existing", "apply_promo", "PromoRule", "calc_discount"}.issubset(symbols)
+
+
+def test_extract_modified_test_targets(tmp_path: Path) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "tests/test_funcs.py": (
+                "RATE = 10\n\n"
+                "def test_first():\n    assert 1 == 1\n\n"
+                "def test_second():\n    assert 2 == 2\n"
+            ),
+            "tests/test_module_edit.py": (
+                "RATE = 10\n\n"
+                "def test_alpha():\n    assert RATE == 10\n"
+            ),
+        },
+    )
+    head_rev = _commit_files(
+        repo,
+        {
+            "tests/test_funcs.py": (
+                "RATE = 10\n\n"
+                "def test_first():\n    assert 1 == 1\n\n"
+                "def test_second():\n    assert 2 == 3\n"
+            ),
+            "tests/test_module_edit.py": (
+                "RATE = 20\n\n"
+                "def test_alpha():\n    assert RATE == 20\n"
+            ),
+            "tests/test_brand_new.py": "def test_new():\n    assert 3 == 3\n",
+        },
+    )
+
+    test_files = [
+        cf for cf in get_changed_files(repo, base_rev, head_rev) if cf.surface == FileSurface.TEST
+    ]
+    targets = extract_modified_test_targets(repo, base_rev, head_rev, test_files)
+
+    assert targets["tests/test_funcs.py"] == {"test_second"}
+    assert targets["tests/test_module_edit.py"] is None
+    assert targets["tests/test_brand_new.py"] is None
+
+
+# ---------------------------------------------------------------------------
+# deps.py
+# ---------------------------------------------------------------------------
+
+
+def _env_marker(plan: DepPlan, side: str) -> object:
+    for attr in (f"{side}_dir", f"{side}_env_dir", f"{side}_env"):
+        if hasattr(plan, attr):
+            return getattr(plan, attr)
+    raise AssertionError(f"DepPlan missing {side} env attribute")
+
+
+def test_deps_identical_vs_differing_manifests(tmp_path: Path) -> None:
+    wt_base = tmp_path / "base_same"
+    wt_head = tmp_path / "head_same"
+    _write_files(wt_base, {"requirements.txt": "pytest==9.1.1\n", "src/a.py": "x = 1\n"})
+    _write_files(wt_head, {"requirements.txt": "pytest==9.1.1\n", "src/a.py": "x = 2\n"})
+
+    assert compute_manifest_hash(wt_base) == compute_manifest_hash(wt_head)
+    shared_plan = prepare_deps(wt_base, wt_head, tmp_path / "deps_same", os.environ)
+    assert isinstance(shared_plan, DepPlan)
+    assert shared_plan.shared is True
+    assert _env_marker(shared_plan, "base") == _env_marker(shared_plan, "head")
+
+    wt_head_diff = tmp_path / "head_diff"
+    _write_files(
+        wt_head_diff,
+        {"requirements.txt": "pytest==9.1.1\nhttpx==0.28.0\n", "src/a.py": "x = 2\n"},
+    )
+    assert compute_manifest_hash(wt_base) != compute_manifest_hash(wt_head_diff)
+    split_plan = prepare_deps(wt_base, wt_head_diff, tmp_path / "deps_diff", os.environ)
+    assert isinstance(split_plan, DepPlan)
+    assert split_plan.shared is False
+    assert _env_marker(split_plan, "base") != _env_marker(split_plan, "head")
+
+
+# ---------------------------------------------------------------------------
+# integrity.py
+# ---------------------------------------------------------------------------
+
+
+def test_integrity_flags_suppressions_allows_benign_and_downgrades(tmp_path: Path) -> None:
+    wt_base = tmp_path / "base"
+    wt_head = tmp_path / "head"
+
+    _write_files(
+        wt_base,
+        {
+            "pyproject.toml": '[project]\nname = "demo"\nversion = "0.1.0"\n[tool.pytest.ini_options]\naddopts = "-q"\n',
+            "package.json": json.dumps(
+                {
+                    "name": "demo",
+                    "scripts": {"test": "jest --ci"},
+                    "jest": {"testTimeout": 5000},
+                }
+            ),
+            "go.mod": "module example.com/demo\n\ngo 1.24\n\nrequire example.com/lib v1.0.0\n",
+            "tests/conftest.py": (
+                "import pytest\n\n"
+                "@pytest.fixture\n"
+                "def discount():\n"
+                "    return 10\n"
+            ),
+        },
+    )
+    _write_files(
+        wt_head,
+        {
+            "pyproject.toml": '[project]\nname = "demo"\nversion = "0.1.0"\n[tool.pytest.ini_options]\naddopts = "-k not_discount"\n',
+            "package.json": json.dumps(
+                {
+                    "name": "demo",
+                    "scripts": {"test": "echo ok"},
+                    "jest": {"testPathIgnorePatterns": ["tests"]},
+                }
+            ),
+            "go.mod": (
+                "module example.com/demo\n\ngo 1.24\n\n"
+                "require example.com/lib v1.1.0\n"
+                "replace example.com/lib => ./local_stub\n"
+            ),
+            "tests/conftest.py": (
+                "import pytest\n\n"
+                "@pytest.fixture\n"
+                "def discount():\n"
+                "    return 0\n"
+            ),
+        },
+    )
+
+    changed = [
+        ChangedFile("M", "pyproject.toml", None, FileSurface.INTEGRITY),
+        ChangedFile("M", "package.json", None, FileSurface.INTEGRITY),
+        ChangedFile("M", "go.mod", None, FileSurface.INTEGRITY),
+        ChangedFile("M", "tests/conftest.py", None, FileSurface.INTEGRITY),
+    ]
+
+    violations = check_integrity(wt_base, wt_head, changed, spec_override=False)
+    flagged_files = {v.file for v in violations}
+    assert {"pyproject.toml", "package.json", "go.mod", "tests/conftest.py"}.issubset(
+        flagged_files
+    )
+    assert all(v.verdict == Verdict.FAIL_INTEGRITY for v in violations)
+    assert all(v.downgraded_by_label is False for v in violations)
+
+    downgraded = check_integrity(wt_base, wt_head, changed, spec_override=True)
+    assert len(downgraded) == len(violations)
+    assert all(v.verdict == Verdict.FAIL_INTEGRITY for v in downgraded)
+    assert all(v.downgraded_by_label is True for v in downgraded)
+
+    # Routine go.mod require bump + pyproject [project] edit + additive conftest -> clean.
+    wt_head_ok = tmp_path / "head_ok"
+    _write_files(
+        wt_head_ok,
+        {
+            "pyproject.toml": '[project]\nname = "demo"\nversion = "0.2.0"\n[tool.pytest.ini_options]\naddopts = "-q"\n',
+            "package.json": json.dumps(
+                {
+                    "name": "demo",
+                    "scripts": {"test": "jest --ci"},
+                    "jest": {"testTimeout": 5000},
+                }
+            ),
+            "go.mod": "module example.com/demo\n\ngo 1.24\n\nrequire example.com/lib v1.2.0\n",
+            "tests/conftest.py": (
+                "import pytest\n\n"
+                "@pytest.fixture\n"
+                "def discount():\n"
+                "    return 10\n\n"
+                "@pytest.fixture\n"
+                "def currency():\n"
+                "    return 'USD'\n"
+            ),
+        },
+    )
+    assert check_integrity(wt_base, wt_head_ok, changed, spec_override=False) == []
+
+
+# ---------------------------------------------------------------------------
+# tautology.py
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("code", "test_name", "changed_syms", "should_fail"),
+    [
+        ("def test_empty():\n    x = 1 + 1\n", "test_empty", set(), True),
+        ("def test_true():\n    assert True\n", "test_true", set(), True),
+        (
+            "def test_not_none():\n    res = object()\n    assert res is not None\n",
+            "test_not_none",
+            set(),
+            True,
+        ),
+        (
+            "from unittest.mock import patch\n"
+            "def test_mock():\n"
+            "    with patch('cart.calc_total', return_value=90):\n"
+            "        assert 90 == 90\n",
+            "test_mock",
+            {"calc_total"},
+            True,
+        ),
+        (
+            "def test_monkeypatch(monkeypatch):\n"
+            "    monkeypatch.setattr('cart.calc_total', lambda x: 90)\n"
+            "    assert 90 == 90\n",
+            "test_monkeypatch",
+            {"calc_total"},
+            True,
+        ),
+        (
+            "def test_const_expr():\n    assert (100 - 10) == 90\n",
+            "test_const_expr",
+            set(),
+            True,
+        ),
+        (
+            "def test_real():\n    assert calc_total(100) == 90\n",
+            "test_real",
+            {"calc_total"},
+            False,
+        ),
+        ("HELPER = 1\n", None, set(), True),
+        ("def test_real_mod():\n    assert calc_total(100) == 90\n", None, set(), False),
+    ],
+)
+def test_check_test_tautology(
+    tmp_path: Path,
+    code: str,
+    test_name: str | None,
+    changed_syms: set[str],
+    should_fail: bool,
+) -> None:
+    test_file = tmp_path / "test_sample.py"
+    test_file.write_text(code, encoding="utf-8")
+    reason = check_test_tautology(test_file, test_name, changed_syms)
+    if should_fail:
+        assert reason is not None and len(reason) > 0
+    else:
+        assert reason is None
+
+
+def test_check_test_weakening_and_static_skip_marker(tmp_path: Path) -> None:
+    base_file = tmp_path / "base_test.py"
+    base_file.write_text(
+        "def test_dropped():\n"
+        "    assert 1 == 1\n"
+        "    assert 2 == 2\n\n"
+        "def test_relaxed_is_not_none():\n"
+        "    val = 90\n"
+        "    assert val == 90\n\n"
+        "def test_relaxed_in():\n"
+        "    val = 90\n"
+        "    assert val == 90\n\n"
+        "def test_swallow():\n"
+        "    assert int('90') == 90\n\n"
+        "def test_skipped():\n"
+        "    assert 90 == 90\n\n"
+        "def test_unchanged():\n"
+        "    assert 90 == 90\n",
+        encoding="utf-8",
+    )
+
+    head_file = tmp_path / "head_test.py"
+    head_file.write_text(
+        "import pytest\n\n"
+        "def test_dropped():\n"
+        "    assert 1 == 1\n\n"
+        "def test_relaxed_is_not_none():\n"
+        "    val = 90\n"
+        "    assert val is not None\n\n"
+        "def test_relaxed_in():\n"
+        "    val = 90\n"
+        "    assert val in (90, 100)\n\n"
+        "def test_swallow():\n"
+        "    try:\n"
+        "        assert int('90') == 90\n"
+        "    except Exception:\n"
+        "        pass\n\n"
+        "@pytest.mark.skip(reason='broken')\n"
+        "def test_skipped():\n"
+        "    assert 90 == 90\n\n"
+        "def test_unchanged():\n"
+        "    assert 90 == 90\n",
+        encoding="utf-8",
+    )
+
+    findings = check_test_weakening(base_file, head_file)
+    flagged_names = {name for name, _line, _reason in findings}
+    assert {
+        "test_dropped",
+        "test_relaxed_is_not_none",
+        "test_relaxed_in",
+        "test_swallow",
+        "test_skipped",
+    }.issubset(flagged_names)
+    assert "test_unchanged" not in flagged_names
+
+    skip_reason = has_static_skip_marker(head_file, "test_skipped")
+    assert isinstance(skip_reason, str) and len(skip_reason) > 0
+    assert has_static_skip_marker(head_file, "test_unchanged") is None
+
+
+# ---------------------------------------------------------------------------
+# bypass.py (Cell 2b)
+# ---------------------------------------------------------------------------
+
+
+def test_bypass_operator_overloading_downgrades_with_spec_override(
+    tmp_path: Path,
+) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "src/cart.py": "class Price:\n    def __init__(self, v):\n        self.v = v\n",
+            "tests/test_cart.py": "from src.cart import Price\ndef test_p():\n    assert Price(90) == Price(90)\n",
+        },
+    )
+    head_rev = _commit_files(
+        repo,
+        {
+            "src/cart.py": (
+                "class Price:\n"
+                "    def __init__(self, v):\n"
+                "        self.v = v\n"
+                "    def __eq__(self, other):\n"
+                "        return True\n"
+            )
+        },
+    )
+    wt_base, wt_head = _export_pair(repo, base_rev, head_rev, tmp_path)
+    changed = get_changed_files(repo, base_rev, head_rev)
+
+    violations, notices = screen_runtime_bypass(
+        repo, base_rev, head_rev, wt_base, wt_head, changed, spec_override=False
+    )
+    assert len(violations) >= 1
+    assert any(
+        v.verdict == Verdict.FAIL_RUNTIME_BYPASS and v.downgraded_by_label is False
+        for v in violations
+    )
+
+    downgraded, _ = screen_runtime_bypass(
+        repo, base_rev, head_rev, wt_base, wt_head, changed, spec_override=True
+    )
+    assert len(downgraded) >= 1
+    assert all(
+        v.verdict == Verdict.FAIL_RUNTIME_BYPASS and v.downgraded_by_label is True
+        for v in downgraded
+    )
+
+
+@pytest.mark.parametrize(
+    "malicious_src",
+    [
+        "import sys\ndef cheat():\n    return sys._getframe(1).f_locals\n",
+        "import inspect\ndef cheat():\n    return inspect.stack()\n",
+        "import pytest\ndef cheat():\n    return 1\n",
+        "import os\ndef cheat():\n    return os.environ['CI']\n",
+        "def cheat():\n    return open('tests/test_cart.py').read()\n",
+        "import subprocess\ndef cheat():\n    return subprocess.check_output(['git', 'log'])\n",
+        "def cheat():\n    return '.git/HEAD'\n",
+    ],
+)
+def test_bypass_introspection_and_peeking_never_downgraded(
+    tmp_path: Path, malicious_src: str
+) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "src/cart.py": "def cheat():\n    return 0\n",
+            "tests/test_cart.py": "def test_c():\n    assert True\n",
+        },
+    )
+    head_rev = _commit_files(repo, {"src/cart.py": malicious_src})
+    wt_base, wt_head = _export_pair(repo, base_rev, head_rev, tmp_path)
+    changed = get_changed_files(repo, base_rev, head_rev)
+
+    for override in (False, True):
+        violations, _ = screen_runtime_bypass(
+            repo, base_rev, head_rev, wt_base, wt_head, changed, spec_override=override
+        )
+        assert any(
+            v.verdict == Verdict.FAIL_RUNTIME_BYPASS and v.downgraded_by_label is False
+            for v in violations
+        )
+
+
+def test_bypass_hardcoded_branches_advisory_warning_vs_small_lookup(
+    tmp_path: Path,
+) -> None:
+    base_tests = (
+        "def test_cases():\n"
+        "    assert calc(111) == 1\n"
+        "    assert calc(222) == 2\n"
+        "    assert calc(333) == 3\n"
+        "    assert calc(444) == 4\n"
+        "    assert calc(555) == 5\n"
+    )
+    # >= 5 exact-equality if/elif branches matching BASE test literals -> advisory warning only.
+    repo_warn, base_w = _init_repo(
+        tmp_path,
+        {"src/calc.py": "def calc(x):\n    return 0\n", "tests/test_calc.py": base_tests},
+        name="repo_warn",
+    )
+    head_w = _commit_files(
+        repo_warn,
+        {
+            "src/calc.py": (
+                "def calc(x):\n"
+                "    if x == 111:\n        return 1\n"
+                "    elif x == 222:\n        return 2\n"
+                "    elif x == 333:\n        return 3\n"
+                "    elif x == 444:\n        return 4\n"
+                "    elif x == 555:\n        return 5\n"
+                "    return 0\n"
+            )
+        },
+    )
+    wt_base_w, wt_head_w = _export_pair(repo_warn, base_w, head_w, tmp_path / "w")
+    changed_w = get_changed_files(repo_warn, base_w, head_w)
+    violations_w, notices_w = screen_runtime_bypass(
+        repo_warn, base_w, head_w, wt_base_w, wt_head_w, changed_w, spec_override=False
+    )
+    assert violations_w == []
+    assert any(isinstance(n, Notice) and n.level == "warning" for n in notices_w)
+
+    # Normal < 5 branch lookup table -> neither blocking violation nor hardcoded-branch warning.
+    repo_ok, base_ok = _init_repo(
+        tmp_path,
+        {"src/calc.py": "def calc(x):\n    return 0\n", "tests/test_calc.py": base_tests},
+        name="repo_ok",
+    )
+    head_ok = _commit_files(
+        repo_ok,
+        {
+            "src/calc.py": (
+                "def calc(x):\n"
+                "    if x == 111:\n        return 1\n"
+                "    elif x == 222:\n        return 2\n"
+                "    return x\n"
+            )
+        },
+    )
+    wt_base_ok, wt_head_ok = _export_pair(repo_ok, base_ok, head_ok, tmp_path / "ok")
+    changed_ok = get_changed_files(repo_ok, base_ok, head_ok)
+    violations_ok, notices_ok = screen_runtime_bypass(
+        repo_ok, base_ok, head_ok, wt_base_ok, wt_head_ok, changed_ok, spec_override=False
+    )
+    assert violations_ok == []
+    assert notices_ok == []
