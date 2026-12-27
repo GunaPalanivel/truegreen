@@ -1,0 +1,5 @@
+# Optional egress snippet for JS/TS repos with uncached npm dependencies.
+# Add inside the check definition in .chainguard/ci/truegreen.yaml (or .chainguard/truegreen.yaml).
+network:
+  egress:
+    - registry.npmjs.org

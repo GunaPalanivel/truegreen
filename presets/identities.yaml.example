@@ -1,0 +1,20 @@
+# Optional cache-pool template for Chainguard Checks.
+# Copy to .chainguard/ci/identities.yaml on your default branch and replace
+# "your-github-org" with your GitHub org or remove subrings for solo repos.
+# Caches do nothing until defined on the default branch and warm over ~15 min.
+version: 1
+trust:
+  groups:
+    members:
+      github: {org: your-github-org}
+  subrings:
+    member:
+      authors: [members]
+  github_token: 1.member
+  cache:
+    trunk:
+      rings: [2]
+    trusted:
+      rings: [1.member]
+      seed: trunk
+identities: {}

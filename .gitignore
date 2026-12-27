@@ -1,0 +1,48 @@
+# Local planning notes, raw dumps, and agent config (never commit)
+/1.md
+/deep.md
+/deep2.md
+/frontier-researcher-os.md
+/harness.md
+/initial.md
+/skill.md
+/validate.md
+/verify.md
+/Gemini_installation_query*.pdf
+/PRD/
+/local/
+/.idea/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Node / JS / TS
+node_modules/
+npm-debug.log*
+coverage/
+
+# Go
+*.test
+*.out
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+*.swp
+*.swo
+.env
+.env.*
+!.env.example

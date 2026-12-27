@@ -1,0 +1,6 @@
+# Optional egress snippet for Go repos with uncached Go modules.
+# Add inside the check definition in .chainguard/ci/truegreen.yaml (or .chainguard/truegreen.yaml).
+network:
+  egress:
+    - proxy.golang.org
+    - sum.golang.org

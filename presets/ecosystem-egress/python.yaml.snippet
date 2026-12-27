@@ -1,0 +1,6 @@
+# Optional egress snippet for Python repos with uncached PyPI dependencies.
+# Add inside the check definition in .chainguard/ci/truegreen.yaml (or .chainguard/truegreen.yaml).
+network:
+  egress:
+    - pypi.org          # package index
+    - files.pythonhosted.org  # package downloads
