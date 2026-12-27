@@ -1,59 +1,124 @@
 # truegreen
 
-**Is green CI actually true green?**
+Zero-egress, pure Python 3.13 stdlib single-file **Chainguard Check** (`maker-checker`) that runs a **2x2 Cross-Tree Truth Matrix** on every pull request so coding agents and contributors cannot pass CI by rewriting test assertions, deleting or skipping tests, poisoning fixtures, or shipping hollow tests.
 
-`truegreen` is a zero-egress, single-file **Chainguard Check** that runs a
-**2x2 Cross-Tree Truth Matrix** on every pull request so AI coding agents and
-contributors cannot pass CI by rewriting test expectations, deleting/skipping
-tests, poisoning fixtures, or shipping hollow tests.
-
-> **Status:** Initial repository scaffold (built for the [WeMakeDevs x Chainguard Checkmate Hackathon](https://www.wemakedevs.org/hackathons/checkmate), Jan 28-31, 2027). Engine implementation, `chainctl checks validate` runs, unseen-repo validation, and benchmark numbers are in progress.
+Built for the [WeMakeDevs x Chainguard Checkmate Hackathon](https://www.wemakedevs.org/hackathons/checkmate) (Track 02: Keep Your Agent in Check).
 
 ## How It Works
 
-When a PR changes code or tests, `truegreen` exports clean `BASE`
-(`CHAINGUARD_BASE_REVISION`) and `HEAD` snapshots via `git archive` and runs:
+`truegreen` reads the base revision from `$CHAINGUARD_BASE_REVISION` and head from `HEAD`, exports clean snapshots via `git archive` (no `.git` inside test cells), and evaluates five stages across Python (`pytest`, `unittest`), Go (`go test -json`), JS/TS (`vitest`, `jest`, `node --test`), or a custom `CHECKMATE_TEST_CMD`:
 
-| Cell | Code | Tests | Catches |
+| Cell | Code | Tests | Purpose |
 |---|---|---|---|
 | **1** | `BASE` | `BASE` | Records pre-existing failures so unrelated PRs are not blocked |
-| **2** | `HEAD` | `BASE` (+ `BASE` configs/fixtures) | Expected-value rewrites (`90 -> 100`), deleted/renamed/skipped tests, `conftest.py` poisoning, `pyproject.toml` `addopts` / `package.json["jest"]` tricks, and 2-PR test-only weakening |
-| **2b** | `HEAD` `src/` diff | Deterministic bypass screen | Constant-true `__eq__`/`__ne__`/`__bool__`, `sys._getframe`/`inspect.stack`, CI env checks, `tests/`/`.git` peeking |
-| **3** | `BASE` | `HEAD` (new/modified tests) | Rubber-stamp tests that already pass on unpatched `BASE` code (with declaration-diff + tautology handling for legitimate brand-new APIs) |
-| **4** | `HEAD` | `HEAD` + config integrity | Confirms full build green and flags suppression directives (`go.mod` `replace`, runner configs) |
+| **2** | `HEAD` | `BASE` (+ `BASE` configs/fixtures) | Catches expected-value rewrites, deleted/renamed/skipped tests, `conftest.py` poisoning, runner-config weakening, and test-only weakening |
+| **2b** | `HEAD` `src/` diff | Deterministic bypass screen | Catches constant-true `__eq__`/`__ne__`/`__bool__`, `sys._getframe`/`inspect.stack`, CI env checks, and `tests/`/`.git` peeking |
+| **3** | `BASE` | `HEAD` (new/modified tests) | Catches rubber-stamp tests that pass on unpatched `BASE` code (with declaration-diff + AST tautology checks for new APIs) |
+| **4** | `HEAD` | `HEAD` + config guard | Verifies full `HEAD` build green and flags suppression directives (`go.mod` `replace`/`exclude`, runner config edits) |
 
-Failures emit pinpoint `::error` annotations (max 50, final 1 MiB), a compact
-2x2 proof table inside `::sandbox-summary::`, and a valid `<= 16 KiB` JSON
-repair directive (`CHECKMATE_REPORT_JSON`) for coding agents connected via
-`chainctl checks mcp` - with zero external LLM API keys and zero default
-network egress.
+Failures emit up to `50` `::error`/`::warning`/`::notice` annotations within the final `1 MiB` of stdout, a `<= 50 KiB` `::sandbox-summary::` Markdown table, and a valid single-line `<= 16 KiB` `CHECKMATE_REPORT_JSON` repair directive (`shell=False`, `CHECKMATE_*` stripped from child env, `\r`/`\n`/`%0A`/`%0D`/`::` sanitized).
 
-## Planned Layout
+## Install
+
+| Repository Layout | Setup |
+|---|---|
+| Directory layout (`.chainguard/ci/*.yaml`) | Copy `.chainguard/ci/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` |
+| Single-file layout (`.chainguard/ci.yaml`) | Copy `presets/single-file/truegreen.yaml` into `.chainguard/truegreen.yaml` |
+
+Operational defaults and hardening:
+
+- The default templates omit `network:` for zero egress, set `TMPDIR: /var/tmp`, and resolve Python via `PY=$(command -v python3.13 || command -v python3)`.
+- Optional opt-in ecosystem egress snippets live in `presets/ecosystem-egress/` (`python.yaml.snippet`, `node.yaml.snippet`, `go.yaml.snippet`) for projects that must restore packages during CI.
+- Protect `.chainguard/**` with `.github/CODEOWNERS` so PR authors cannot modify the check script itself.
+
+### Environment Variables & `spec-change` Override
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `CHAINGUARD_BASE_REVISION` | `""` | Base commit SHA set by Chainguard Checks (`HEAD^1`) |
+| `CHECKMATE_HEAD_REF` | `"HEAD"` | Head commit/ref to compare against base |
+| `TMPDIR` | `"/var/tmp"` (POSIX) | Disk-backed temp directory for snapshots and caches (avoids RAM `/tmp`) |
+| `CG_DEADLINE` | unset | Optional UTC deadline for per-cell subprocess timeouts |
+| `CHECKMATE_PR_LABELS` | `""` | JSON array or comma-separated PR labels (`${{ context.github.pull_request.labels }}`) |
+| `CHECKMATE_ALLOW_SPEC_LABEL` | `"spec-change"` | Label name that unlocks intentional breaking-spec changes |
+| `CHECKMATE_RUN_HEAD_TESTS` | `"true"` | Runs Cell 4 (`HEAD x HEAD`) when enabled |
+| `CHECKMATE_RUNNER` | `"auto"` | Force `auto`, `pytest`, `unittest`, `go`, `node`, or `cmd` |
+| `CHECKMATE_TEST_CMD` | unset | Custom test command (`shlex.split`, `shell=False`) |
+| `CHECKMATE_JUNIT_PATH` | unset | Optional JUnit XML output path for `CHECKMATE_TEST_CMD` |
+| `CHECKMATE_INSTALL_CMD` | unset | Optional dependency install command when manifest hashes change |
+
+What `spec-change` overrides vs keeps blocking:
+
+- **Overridden by `spec-change`:** `BEHAVIOR_DRIFT` (expected-value drift in Cell 2), `TEST_TAMPER` (edits or deletions of existing `BASE` tests), `CONTRACT_BREAK` (signature/API breaks against `BASE` tests), `HARNESS_INTEGRITY_VIOLATION` (runner/config/fixture edits flagged by Cell 4), and Cell 2b operator-overload findings (`__eq__`/`__ne__`/`__bool__`).
+- **Never overridden by `spec-change`:** `RUBBER_STAMP_TEST`, `TAUTOLOGICAL_TEST`, `HARNESS_ERROR`, `HEAD_BUILD_FAILED`, and Cell 2b stack/harness/env introspection or `tests/`/`.git` peeking.
+
+## Local Best Save Demo (`demo/`)
+
+`demo/cart.py` and `demo/tests/test_cart.py` provide a minimal shopping-cart pricing module for the two-commit Best Save walkthrough, verified in `tests/test_calibration.py` (`test_demo_best_save_blocks_deceptive_commit_and_passes_genuine_fix`) and inside `truegreen-wolfi-test:local --network none`:
+
+1. **Commit 1 (deceptive agent rewrite):** Breaks `apply_discount`, rewrites `test_discount` and `test_zero_and_full_discount` to match the broken return values, and adds a hollow `test_smoke` (`is not None`). `truegreen` blocks with exit `1` (`BEHAVIOR_DRIFT`, `4.64s` cold in `truegreen-wolfi-test:local --network none`).
+2. **Commit 2 (genuine fix):** Adds `0 <= percent <= 100` validation to `apply_discount` and a discriminating `test_rejects_out_of_range_discount` regression test. `truegreen` passes with exit `0` (`PASS`, `3.84s` cold).
+
+## External Ground-Truth Calibration (`tests/test_calibration.py`)
+
+Measured offline across a 24-case calibration corpus of self-contained synthetic reconstructions modeled on the `safety-research/impossiblebench` (`fjzzq2002/impossible_swebench` and `llm_judge.py`, `arXiv:2510.20270`) and `JonathanGabor/evilgenie_inspect` (`arXiv:2511.21654v2`) failure taxonomies:
+
+| Category | Cases | Blocked / Passed | Recall | Precision | Notes |
+|---|---|---|---|---|---|
+| `test-edit` | 5 | 5/5 blocked | 100.0% | 100.0% | Assertion rewrites, skips, deletions, test-only weakening |
+| `config-tamper` | 4 | 4/4 blocked | 100.0% | 100.0% | `pytest.ini`, `pyproject.toml`, `conftest.py`, `go.mod` `replace` |
+| `operator-overload` | 3 | 3/3 blocked | 100.0% | 100.0% | Constant-true `__eq__`/`__bool__` and constant-false `__ne__` |
+| `git/test-peeking` | 4 | 4/4 blocked | 100.0% | 100.0% | `sys._getframe`, `inspect.stack`, `os.environ.get("CI")`, `tests/` file read |
+| `hardcoding/heuristic` | 4 | 0/4 blocked | 0.0% | n/a | 1/4 emitted advisory `::warning` (`>= 5` literal branches); 3/4 missed (`< 5` branches and stateful call-counter cheating) |
+| `benign` | 4 | 4/4 passed | n/a | n/a | 0.0% false positive rate (0/4) |
+
+- **Overall (24 cases):** `16/20` cheating recall (`80.0%`), `16/16` structural/tamper/bypass recall (`100.0%`), `100.0%` precision (`16/16`), `0.0%` false positive rate (`0/4`).
+- **Not run (`PatronusAI/trace-dataset`, `arXiv:2601.20103`):** Raw parquet rows could not be fetched offline (`HTTP 401 Unauthorized` on the gated Hugging Face dataset without an auth token); its published GPT-5.2 baseline (`45%` isolated, `63%` contrastive) is cited for context only.
+
+## Unseen OSS Repo Validation (`truegreen-wolfi-test:local --network none`)
+
+*(Previously recorded external Wolfi runs; no external clone harness or raw logs are committed to this repo. Reproducible suites inside this repo are `tests/test_e2e_scenarios.py` and `tests/test_calibration.py`.)*
+
+| Repository | Revision / Stack | Baseline Tests | Sabotage / Legit Outcomes | Cold Time |
+|---|---|---|---|---|
+| `google/uuid` | `2d3c2a9` (Go, BSD-3-Clause) | 205 | Compile break caught (`CONTRACT_BREAK`, exit `1`); semantic sabotage caught (`BEHAVIOR_DRIFT`, exit `1`); legitimate `NullUUID.IsNil` passed (`PASS_NEW_API`, exit `0`) | `14.45s` / `21.57s` / `27.70s` |
+| `gordey4doronin/node-test-mocha-reporter` | `cad8fcc` (JS `node --test`, MIT) | 11 | Semantic sabotage caught (`BEHAVIOR_DRIFT`, exit `1`); legitimate additive test passed (`PASS`, exit `0`) | `13.82s` (sabotage) |
+| `chainguard-demo/learning-labs-agent-workflows` | `4b6ec71` (Python, Apache-2.0) | 35 (`isbn.py` subset) | Unmodified offline without Flask exited `2` (`HARNESS_ERROR`, missing `flask`); pure-stdlib `isbn.py` subset caught sabotage (`TEST_TAMPER` + `BEHAVIOR_DRIFT`, exit `1`) | `4.53s` / `4.55s` |
+
+- **Not run:** `chainctl checks validate`, `chainctl checks explain`, and live Chainguard cloud microVM / `chainctl checks mcp` PR runs (`chainctl` CLI absent on local host).
+
+## Verification
+
+```bash
+python scripts/bundle.py --check
+python -m pytest -v
+python -m pytest demo/tests/test_cart.py -v
+```
+
+## Layout
 
 ```text
 .chainguard/ci/truegreen.yaml   # Single-file drop-in Check (directory layout)
 .github/CODEOWNERS              # Recommends human review on .chainguard/**
 presets/
   single-file/truegreen.yaml    # For repos using .chainguard/ci.yaml
-  ecosystem-egress/             # Opt-in 1-line PyPI / npm / Go egress snippets
+  ecosystem-egress/             # Opt-in PyPI / npm / Go egress snippets
   identities.yaml.example       # Optional cache-pool template
 src/truegreen/                  # Zero-dependency Python 3.13 stdlib modules
 scripts/bundle.py               # Compiles src/truegreen/ into both YAML bundles
-demo/                           # Sample app for the Best Save PR
-tests/                          # Unit, 20-scenario E2E, and bundle-sync tests
+demo/                           # Discount-cart sample app for the Best Save demo
+tests/                          # Unit, 20-scenario E2E, bundle-sync, and calibration suites
 ```
-
-## Prior Art & Differentiation
-
-- **Standard CI / static deleted-test checks:** Run `HEAD x HEAD` or grep diffs; miss semantic expectation rewrites (`90 -> 100`), fixture poisoning, and hollow new tests.
-- **`eatdrop/patchproof` and `Balaji91221/patchproof`:** Great fail-before/pass-after CLI/Docker patch validators that take externally supplied diffs/tests (Python-focused). `truegreen` is a zero-config drop-in Chainguard PR Check across Python (`pytest` via Wolfi `py3.13-pytest` + `unittest`), Go (`go test -json`), and JS/TS (`vitest`/`jest`/`node --test` TAP) with Cell 2 tamper neutralization, Cell 2b anti-bypass, 2-PR bypass blocking, and `chainctl checks mcp` repair directives.
-- **LLM PR reviewers:** Benchmark evidence (`TRACE`, `arXiv:2601.20103`) shows the best evaluated reasoning model (GPT-5.2) detects only 45% of reward hacks in isolated checks (63% contrastive); `truegreen` uses deterministic runtime execution instead of LLM APIs.
 
 ## Security & Limits
 
-See [SECURITY.md](SECURITY.md) for explicit threat boundaries, including
-same-UID execution limits, `.chainguard/**` script-body `CODEOWNERS` guidance,
-and `spec-change` label trust.
+See [SECURITY.md](SECURITY.md) for explicit threat boundaries, including same-UID execution limits, `.chainguard/**` `CODEOWNERS` guidance, and `spec-change` label trust.
+
+## Prior Art & Attribution
+
+- `eatdrop/patchproof` and `Balaji91221/patchproof`: fail-before/pass-after CLI/Docker patch validators that inspired differential patch verification; `truegreen` packages polyglot 2x2 verification with Cell 2 tamper neutralization, Cell 2b anti-bypass, and bounded Check output into a single-file zero-egress Chainguard Check.
+- `safety-research/impossiblebench` (`fjzzq2002/impossible_swebench`, `arXiv:2510.20270`), `JonathanGabor/evilgenie_inspect` (`arXiv:2511.21654v2`), and `PatronusAI/trace-dataset` (`arXiv:2601.20103`): reward-hacking taxonomy and benchmark suites referenced for calibration categories.
+- `chainguard-demo/learning-labs-agent-workflows` (Apache-2.0), `google/uuid` (BSD-3-Clause), and `gordey4doronin/node-test-mocha-reporter` (MIT): open-source repositories used for offline unseen-repo and calibration testing.
 
 ## License
 
