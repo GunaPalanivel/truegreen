@@ -44,6 +44,12 @@ _BASE_MISSING_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         "single",
     ),
     (re.compile(r"\bundefined:\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)"), "single"),
+    (
+        re.compile(
+            r"\S+\.([A-Za-z_]\w*)\s+undefined\s+\(type\s+[^\n]+?\s+has no field or method\s+\1\)"
+        ),
+        "single",
+    ),
     (re.compile(r'cannot find package "([^"]+)"'), "single"),
     (re.compile(r"package ([^\s]+) is not in (?:std|GOROOT)"), "single"),
     (re.compile(r"Cannot find module ['\"]([^'\"]+)['\"]"), "single"),
@@ -162,14 +168,30 @@ def normalize_test_id(raw_id: str, wt_dir: Path) -> str:
 
 
 def base_test_id(test_id: str, runner_name: str = "") -> str:
+    rname = runner_name.strip().lower()
+    path_part, first_sep, rest = test_id.partition("::")
+
+    if rname == "pytest":
+        if first_sep:
+            if "[" in rest and rest.endswith("]"):
+                rest = rest.split("[", 1)[0]
+            return f"{path_part}{first_sep}{rest}"
+        if "[" in test_id and test_id.endswith("]"):
+            return test_id.split("[", 1)[0]
+        return test_id
+
+    if not rname:
+        if first_sep:
+            if "[" in rest and rest.endswith("]") and " " not in rest.split("[", 1)[0]:
+                rest = rest.split("[", 1)[0]
+                return f"{path_part}{first_sep}{rest}"
+        elif "[" in test_id and test_id.endswith("]") and " " not in test_id.split("[", 1)[0]:
+            return test_id.split("[", 1)[0]
+
     head, sep, leaf = test_id.rpartition("::")
     if not sep:
         head = ""
         leaf = test_id
-
-    rname = runner_name.strip().lower()
-    if rname == "pytest" or (not rname and "[" in leaf and leaf.endswith("]")):
-        leaf = leaf.split("[", 1)[0]
 
     if rname == "go" or (
         not rname
@@ -193,23 +215,37 @@ def _base_is_windows_apps_path(path_str: str) -> bool:
 
 
 def resolve_python_executable(env: Mapping[str, str]) -> str:
+    names = ("python3.13", "python3", "python")
+    exts = (".exe", "") if os.name == "nt" else ("",)
+    search_dirs: list[str] = []
+
+    venv_val = (env.get("VIRTUAL_ENV") or "").strip().strip('"')
+    if venv_val:
+        sub_dirs = ("Scripts", "bin") if os.name == "nt" else ("bin",)
+        for sub in sub_dirs:
+            venv_bin = os.path.join(venv_val, sub)
+            if os.path.isdir(venv_bin):
+                search_dirs.append(venv_bin)
+
     path_val = env.get("PATH", "")
     if path_val:
-        names = ("python3.13", "python3", "python")
-        exts = (".exe", "") if os.name == "nt" else ("",)
+        for directory in path_val.split(os.pathsep):
+            dir_clean = directory.strip().strip('"')
+            if dir_clean:
+                search_dirs.append(dir_clean)
+
+    for dir_clean in search_dirs:
+        if _base_is_windows_apps_path(dir_clean):
+            continue
         for exe_name in names:
-            for directory in path_val.split(os.pathsep):
-                dir_clean = directory.strip().strip('"')
-                if not dir_clean or _base_is_windows_apps_path(dir_clean):
-                    continue
-                for ext in exts:
-                    cand = os.path.join(dir_clean, exe_name + ext)
-                    if (
-                        os.path.isfile(cand)
-                        and os.access(cand, os.X_OK)
-                        and not _base_is_windows_apps_path(cand)
-                    ):
-                        return cand
+            for ext in exts:
+                cand = os.path.join(dir_clean, exe_name + ext)
+                if (
+                    os.path.isfile(cand)
+                    and os.access(cand, os.X_OK)
+                    and not _base_is_windows_apps_path(cand)
+                ):
+                    return cand
     return sys.executable
 
 
@@ -358,9 +394,13 @@ def parse_junit_xml(xml_path: Path, wt_dir: Path) -> list[TestResult]:
             if classname:
                 _, cls_parts = _base_resolve_file_from_dotted(classname, wt_dir)
         elif is_collection_err:
-            probe = name if not classname else classname
+            probe = name if (not classname or classname == "pytest") else classname
             if probe and probe != "pytest":
-                rel_file, _ = _base_resolve_file_from_dotted(probe, wt_dir)
+                norm_probe = normalize_test_id(probe, wt_dir)
+                if ("/" in norm_probe or norm_probe.endswith(".py")) and (wt_dir / norm_probe).is_file():
+                    rel_file = norm_probe
+                else:
+                    rel_file, _ = _base_resolve_file_from_dotted(probe, wt_dir)
         elif classname:
             rel_file, cls_parts = _base_resolve_file_from_dotted(classname, wt_dir)
 

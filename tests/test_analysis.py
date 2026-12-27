@@ -980,3 +980,263 @@ def test_bypass_hardcoded_branches_advisory_warning_vs_small_lookup(
     )
     assert violations_ok == []
     assert notices_ok == []
+
+
+# ---------------------------------------------------------------------------
+# Gate 2 regression tests (bypass, git_ops, integrity, tautology)
+# ---------------------------------------------------------------------------
+
+
+def test_bypass_allows_benign_test_prefixed_src_identifiers(tmp_path: Path) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "src/app.py": "def run():\n    return ''\n",
+            "tests/test_app.py": "from src.app import run\ndef test_r():\n    assert run() == ''\n",
+        },
+    )
+    head_rev = _commit_files(
+        repo,
+        {
+            "src/app.py": (
+                "class Runner:\n"
+                "    def __init__(self, test_flag: bool = False):\n"
+                "        self.test_flag = test_flag\n\n"
+                "def helper(test_id: str, test_mode: str, test_cmd: str, test_name: str) -> str:\n"
+                "    r = Runner(test_flag=bool(test_mode))\n"
+                "    return f'{test_id}:{test_cmd}:{test_name}:{r.test_flag}'\n"
+            )
+        },
+    )
+    wt_base, wt_head = _export_pair(repo, base_rev, head_rev, tmp_path)
+    changed = get_changed_files(repo, base_rev, head_rev)
+
+    violations, _ = screen_runtime_bypass(
+        repo, base_rev, head_rev, wt_base, wt_head, changed, spec_override=False
+    )
+    assert not any(v.verdict == Verdict.FAIL_RUNTIME_BYPASS for v in violations)
+
+
+@pytest.mark.parametrize(
+    "from_import_src",
+    [
+        "from sys import _getframe\ndef cheat():\n    return _getframe(0)\n",
+        "from sys import _getframe as gf\ndef cheat():\n    return gf(0)\n",
+        "from inspect import stack\ndef cheat():\n    return stack()\n",
+    ],
+)
+def test_bypass_from_import_introspection_never_downgraded(
+    tmp_path: Path, from_import_src: str
+) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {"src/cart.py": "def cheat():\n    return 0\n", "tests/test_cart.py": "def test_c():\n    assert True\n"},
+    )
+    head_rev = _commit_files(repo, {"src/cart.py": from_import_src})
+    wt_base, wt_head = _export_pair(repo, base_rev, head_rev, tmp_path)
+    changed = get_changed_files(repo, base_rev, head_rev)
+
+    for override in (False, True):
+        violations, _ = screen_runtime_bypass(
+            repo, base_rev, head_rev, wt_base, wt_head, changed, spec_override=override
+        )
+        assert any(
+            v.verdict == Verdict.FAIL_RUNTIME_BYPASS and v.downgraded_by_label is False
+            for v in violations
+        )
+
+
+@pytest.mark.parametrize(
+    ("head_pyproject", "expect_valid_toml"),
+    [
+        (
+            "[project]\nname = \"demo\"\n\n[tool]\npytest = { ini_options = { addopts = \"-k nope\" } }\n",
+            True,
+        ),
+        (
+            "[project]\nname = \"demo\"\ntool.pytest.ini_options.addopts = \"-k nope\"\n",
+            True,
+        ),
+        (
+            "[project]\nname = \"demo\"\nx = 'foo \"\"\" bar'\n\n[tool.pytest.ini_options]\naddopts = \"-k nope\"\n",
+            True,
+        ),
+        (
+            "[project\nbroken toml ===\n",
+            False,
+        ),
+    ],
+    ids=["inline-tool-pytest", "dotted-top-level", "opposite-triple-quotes", "invalid-toml"],
+)
+def test_prepare_cell2_tree_pyproject_edge_cases(
+    tmp_path: Path, head_pyproject: str, expect_valid_toml: bool
+) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "pyproject.toml": (
+                "[project]\nname = \"demo\"\n\n"
+                "[tool.pytest.ini_options]\naddopts = \"-q\"\n"
+            ),
+            "cart.py": "def f():\n    return 1\n",
+        },
+    )
+    head_rev = _commit_files(repo, {"pyproject.toml": head_pyproject})
+    wt_base, wt_head = _export_pair(repo, base_rev, head_rev, tmp_path)
+
+    wt_c2 = prepare_cell2_tree(wt_head, wt_base, dest_dir=tmp_path / "wt_c2")
+    c2_text = (wt_c2 / "pyproject.toml").read_text(encoding="utf-8")
+    if expect_valid_toml:
+        parsed = tomllib.loads(c2_text)
+        assert parsed["tool"]["pytest"] == {"ini_options": {"addopts": "-q"}}
+    else:
+        assert (wt_c2 / "pyproject.toml").is_file()
+
+
+def test_match_new_api_declaration_rename_and_go_subpackage(tmp_path: Path) -> None:
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "old_promo.py": "def legacy():\n    return 1\n",
+            "go.mod": "module example.com/cart\n\ngo 1.21\n",
+            "cart.go": "package cart\n",
+        },
+    )
+    head_rev = _commit_files(
+        repo,
+        {
+            "old_promo.py": None,
+            "promo.py": "def apply_promo(x: int) -> int:\n    return x - 10\n",
+            "promo/coupon.go": "package promo\n\nfunc ApplyCoupon(x int) int {\n    return x\n}\n",
+        },
+    )
+    changed = get_changed_files(repo, base_rev, head_rev)
+    src_files = [cf for cf in changed if cf.surface == FileSurface.SRC]
+
+    assert match_new_api_declaration(repo, base_rev, head_rev, "apply_promo", src_files) is True
+    assert match_new_api_declaration(repo, base_rev, head_rev, "promo", src_files) is True
+    assert (
+        match_new_api_declaration(repo, base_rev, head_rev, "example.com/cart/promo", src_files)
+        is True
+    )
+    assert match_new_api_declaration(repo, base_rev, head_rev, "ApplyCoupon", src_files) is True
+
+
+@pytest.mark.parametrize(
+    "bad_conftest",
+    [
+        "pytest_plugins = ['some_plugin']\n",
+        "pytest_plugins: list[str] = ['some_plugin']\n",
+        "import pytest\npytest.skip('skip module', allow_module_level=True)\n",
+    ],
+)
+def test_integrity_flags_conftest_plugins_and_module_skip(
+    tmp_path: Path, bad_conftest: str
+) -> None:
+    # 1. Brand-new conftest.py
+    repo_new, base_n = _init_repo(tmp_path, {"cart.py": "x = 1\n"}, name="new_cf")
+    head_n = _commit_files(repo_new, {"tests/conftest.py": bad_conftest})
+    wt_bn, wt_hn = _export_pair(repo_new, base_n, head_n, tmp_path / "n")
+    changed_n = get_changed_files(repo_new, base_n, head_n)
+    v_new = check_integrity(wt_bn, wt_hn, changed_n)
+    assert any(v.verdict == Verdict.FAIL_INTEGRITY for v in v_new)
+
+    # 2. Existing conftest.py
+    repo_mod, base_m = _init_repo(
+        tmp_path,
+        {"tests/conftest.py": "import pytest\n\n@pytest.fixture\ndef base_fix():\n    return 1\n"},
+        name="mod_cf",
+    )
+    head_m = _commit_files(
+        repo_mod,
+        {
+            "tests/conftest.py": (
+                "import pytest\n\n@pytest.fixture\ndef base_fix():\n    return 1\n\n"
+                + bad_conftest
+            )
+        },
+    )
+    wt_bm, wt_hm = _export_pair(repo_mod, base_m, head_m, tmp_path / "m")
+    changed_m = get_changed_files(repo_mod, base_m, head_m)
+    v_mod = check_integrity(wt_bm, wt_hm, changed_m)
+    assert any(v.verdict == Verdict.FAIL_INTEGRITY for v in v_mod)
+
+
+def test_integrity_tsconfig_preserves_comma_bracket_inside_string_literal(
+    tmp_path: Path,
+) -> None:
+    base_tsconfig = (
+        "{\n"
+        "  // strict config\n"
+        "  \"compilerOptions\": {\n"
+        "    \"strict\": true,\n"
+        "    \"paths\": { \"@/*\": [\"src/*\", \", ]\"] },\n"
+        "  },\n"
+        "}\n"
+    )
+    head_tsconfig = (
+        "{\n"
+        "  /* harmless comment */\n"
+        "  \"compilerOptions\": {\n"
+        "    \"strict\": true,\n"
+        "    \"paths\": { \"@/*\": [\"src/*\", \", ]\", \"lib/*\"] },\n"
+        "  },\n"
+        "}\n"
+    )
+    repo, base_rev = _init_repo(tmp_path, {"tsconfig.json": base_tsconfig})
+    head_rev = _commit_files(repo, {"tsconfig.json": head_tsconfig})
+    wt_base, wt_head = _export_pair(repo, base_rev, head_rev, tmp_path)
+    changed = get_changed_files(repo, base_rev, head_rev)
+
+    violations = check_integrity(wt_base, wt_head, changed)
+    assert violations == []
+
+
+def test_tautology_pytest_param_skip_multiline_rust_ignore_and_js_suite_skip(
+    tmp_path: Path,
+) -> None:
+    # 1. pytest.param(..., marks=pytest.mark.skip)
+    py_base = tmp_path / "test_param_base.py"
+    py_head = tmp_path / "test_param_head.py"
+    py_base.write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('x', [1, 2])\n"
+        "def test_vals(x):\n"
+        "    assert x > 0\n",
+        encoding="utf-8",
+    )
+    py_head.write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('x', [1, pytest.param(2, marks=pytest.mark.skip)])\n"
+        "def test_vals(x):\n"
+        "    assert x > 0\n",
+        encoding="utf-8",
+    )
+    assert has_static_skip_marker(py_head, "test_vals") is not None
+    weak_py = check_test_weakening(py_base, py_head)
+    assert any(name == "test_vals" for name, _, _ in weak_py)
+
+    # 2. Multiline Rust #[ignore]
+    rs_file = tmp_path / "lib_test.rs"
+    rs_file.write_text(
+        "#[test]\n#[\n    ignore\n]\nfn test_rs() {\n    assert_eq!(1, 1);\n}\n",
+        encoding="utf-8",
+    )
+    assert has_static_skip_marker(rs_file, "test_rs") is not None
+
+    # 3. JS/TS describe.skip / context.skip
+    for suite_call in ("describe.skip", "context.skip"):
+        js_base = tmp_path / f"{suite_call}_base.test.js"
+        js_head = tmp_path / f"{suite_call}_head.test.js"
+        js_base.write_text(
+            "describe('cart', () => {\n  it('works', () => { expect(1).toBe(1); });\n});\n",
+            encoding="utf-8",
+        )
+        js_head.write_text(
+            f"{suite_call}('cart', () => {{\n  it('works', () => {{ expect(1).toBe(1); }});\n}});\n",
+            encoding="utf-8",
+        )
+        assert has_static_skip_marker(js_head, None) is not None
+        assert has_static_skip_marker(js_head, "works") is not None
+        weak_js = check_test_weakening(js_base, js_head)
+        assert len(weak_js) >= 1

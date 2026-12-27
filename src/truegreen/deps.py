@@ -170,6 +170,9 @@ def _dep_run_install(
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
                 check=False,
             )
             if venv_proc.returncode != 0:
@@ -195,6 +198,8 @@ def _dep_run_install(
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=180,
         check=False,
     )

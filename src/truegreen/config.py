@@ -202,6 +202,8 @@ def build_child_env(
             out[key] = value
     out["TMPDIR"] = str(tmp_root)
     out["CI"] = "true"
+    out["PYTHONUTF8"] = "1"
+    out["PYTHONIOENCODING"] = "utf-8"
     if extra:
         for key, value in extra.items():
             if not key.upper().startswith("CHECKMATE_"):

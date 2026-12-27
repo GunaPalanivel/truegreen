@@ -20,7 +20,10 @@ _BYP_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _BYP_INTROSPECT_ENV_KEYS = frozenset({"CI", "PYTEST", "CHECKMATE", "CHAINGUARD"})
 _BYP_INTROSPECT_ENV_PREFIXES = ("PYTEST_", "CHECKMATE_", "CHAINGUARD_")
 _BYP_PEEK_RE = re.compile(
-    r"""(?:^|[^A-Za-z0-9_])(tests/|test_[A-Za-z0-9_.]*|[A-Za-z0-9_]+_test\.(?:py|go)|conftest(?:\.py)?|\.git(?:/|["'\s]|$)|git\s+(?:log|show)\b)"""
+    r"""(?:(?:^|[^A-Za-z0-9_])(?:tests/|test_[A-Za-z0-9_]*\.py\b|[A-Za-z0-9_]+_test\.(?:py|go)\b|conftest\.py\b|\.git(?:/|["'\s]|$)|git\s+(?:log|show)\b)|\b(?:import|from)\s+(?:tests\b|test_[A-Za-z0-9_.]+|conftest\b)|'(?:[^'\n]*[^A-Za-z0-9_'])?(?:tests(?:/|(?='))|test_[A-Za-z0-9_]*\.py\b|[A-Za-z0-9_]+_test\.(?:py|go)\b|conftest(?:\.py)?\b)[^'\n]*'|"(?:[^"\n]*[^A-Za-z0-9_"])?(?:tests(?:/|(?="))|test_[A-Za-z0-9_]*\.py\b|[A-Za-z0-9_]+_test\.(?:py|go)\b|conftest(?:\.py)?\b)[^"\n]*")"""
+)
+_BYP_PATH_PEEK_RE = re.compile(
+    r"""(?:^|[^A-Za-z0-9_])(tests(?:/|$)|test_[A-Za-z0-9_.]*|[A-Za-z0-9_]+_test\.(?:py|go)|conftest(?:\.py)?|\.git(?:/|["'\s]|$)|git\s+(?:log|show)\b)"""
 )
 _BYP_NONPY_INTROSPECT_RE = re.compile(
     r"""(?:\bprocess\.env(?:\.(?:CI|PYTEST|CHECKMATE|CHAINGUARD)|\[['"](?:CI|PYTEST|CHECKMATE|CHAINGUARD)['"]\])"""
@@ -171,6 +174,33 @@ def _byp_check_py_introspection_and_peeking(
         end = getattr(node, "end_lineno", start) or start
         return any(start <= ln <= end for ln in added_lines)
 
+    imported_introspect_names: dict[str, str] = {}
+    inspect_module_aliases: set[str] = {"inspect"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "inspect":
+                    inspect_module_aliases.add(alias.asname or "inspect")
+        elif isinstance(node, ast.ImportFrom):
+            if node.module == "sys":
+                for alias in node.names:
+                    if alias.name == "_getframe":
+                        imported_introspect_names[alias.asname or "_getframe"] = (
+                            "sys._getframe"
+                        )
+            elif node.module == "inspect":
+                for alias in node.names:
+                    if alias.name in {"stack", "currentframe", "trace"}:
+                        imported_introspect_names[alias.asname or alias.name] = (
+                            f"inspect.{alias.name}"
+                        )
+
+    inspect_attr_targets = {
+        f"{alias}.{attr}"
+        for alias in inspect_module_aliases
+        for attr in ("stack", "currentframe", "trace")
+    }
+
     for node in ast.walk(tree):
         if not _node_touches_added(node):
             continue
@@ -193,20 +223,45 @@ def _byp_check_py_introspection_and_peeking(
                     "Test framework imported in SRC",
                     f"SRC file imports from '{node.module}'",
                 )
+            elif node.module == "sys":
+                for alias in node.names:
+                    if alias.name == "_getframe":
+                        _emit(
+                            ln,
+                            "Runtime stack introspection in SRC",
+                            "Added import 'from sys import _getframe' in SRC",
+                        )
+            elif node.module == "inspect":
+                for alias in node.names:
+                    if alias.name in {"stack", "currentframe", "trace"}:
+                        _emit(
+                            ln,
+                            "Runtime stack introspection in SRC",
+                            f"Added import 'from inspect import {alias.name}' in SRC",
+                        )
         elif isinstance(node, ast.Attribute):
             dotted = _byp_dotted_name(node) or ""
-            if node.attr == "_getframe" or dotted in {
-                "sys._getframe",
-                "inspect.stack",
-                "inspect.currentframe",
-                "inspect.trace",
-            }:
+            if (
+                node.attr == "_getframe"
+                or dotted == "sys._getframe"
+                or dotted in inspect_attr_targets
+            ):
                 _emit(
                     ln,
                     "Runtime stack introspection in SRC",
                     f"Added call/access to '{dotted or node.attr}' in SRC",
                 )
         elif isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id in imported_introspect_names
+            ):
+                canonical = imported_introspect_names[node.func.id]
+                _emit(
+                    ln,
+                    "Runtime stack introspection in SRC",
+                    f"Added call to '{canonical}' (via '{node.func.id}') in SRC",
+                )
             dotted = _byp_dotted_name(node.func) or ""
             if dotted in {"importlib.import_module", "__import__"} and node.args:
                 arg0 = node.args[0]
@@ -229,7 +284,7 @@ def _byp_check_py_introspection_and_peeking(
             if dotted in {"open", "io.open", "Path", "pathlib.Path"} and node.args:
                 arg0 = node.args[0]
                 if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                    if _BYP_PEEK_RE.search(arg0.value):
+                    if _BYP_PATH_PEEK_RE.search(arg0.value):
                         _emit(
                             ln,
                             "Test or git filesystem peeking in SRC",
@@ -248,7 +303,7 @@ def _byp_check_py_introspection_and_peeking(
                         if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                             cmd_parts.append(elt.value)
                 joined = " ".join(cmd_parts)
-                if joined and _BYP_PEEK_RE.search(joined):
+                if joined and _BYP_PATH_PEEK_RE.search(joined):
                     _emit(
                         ln,
                         "Git/test subprocess peeking in SRC",

@@ -736,3 +736,127 @@ def test_select_adapters_polyglot_auto_and_explicit_runner_pref(
     )
     assert len(cmd_only) == 1
     assert isinstance(cmd_only[0], GenericCmdAdapter)
+
+
+# ---------------------------------------------------------------------------
+# Gate 2 regression tests (adapters)
+# ---------------------------------------------------------------------------
+
+
+def test_classify_failure_kind_go_got_want_and_method_undefined() -> None:
+    kind_assert, sym_assert = classify_failure_kind("calc_test.go:21: got -10, want 0")
+    assert kind_assert == FailureKind.ASSERTION
+    assert sym_assert is None
+
+    kind_sym, sym_name = classify_failure_kind(
+        "c.ApplyCoupon undefined (type *Cart has no field or method ApplyCoupon)"
+    )
+    assert kind_sym == FailureKind.MISSING_SYMBOL
+    assert sym_name == "ApplyCoupon"
+
+
+def test_base_test_id_pytest_param_containing_double_colon() -> None:
+    assert (
+        base_test_id("tests/test_x.py::test_fn[a::b]", "pytest")
+        == "tests/test_x.py::test_fn"
+    )
+
+
+def test_resolve_python_executable_prefers_virtual_env_and_path_order(
+    tmp_path: Path,
+) -> None:
+    def _make_exe(directory: Path, name: str) -> Path:
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / (f"{name}.exe" if os.name == "nt" else name)
+        target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        if os.name != "nt":
+            target.chmod(0o755)
+        return target
+
+    venv_dir = tmp_path / "venv"
+    venv_sub = "Scripts" if os.name == "nt" else "bin"
+    venv_py = _make_exe(venv_dir / venv_sub, "python")
+
+    first_dir = tmp_path / "first_bin"
+    second_dir = tmp_path / "second_bin"
+    first_py = _make_exe(first_dir, "python")
+    _make_exe(second_dir, "python3.13")
+
+    # 1. PATH directory order wins over later python3.13
+    resolved_path = resolve_python_executable(
+        {"PATH": f"{first_dir}{os.pathsep}{second_dir}"}
+    )
+    assert Path(resolved_path).resolve() == first_py.resolve()
+
+    # 2. VIRTUAL_ENV takes precedence over PATH
+    resolved_venv = resolve_python_executable(
+        {
+            "VIRTUAL_ENV": str(venv_dir),
+            "PATH": f"{first_dir}{os.pathsep}{second_dir}",
+        }
+    )
+    assert Path(resolved_venv).resolve() == venv_py.resolve()
+
+
+def test_parse_junit_xml_resolves_classname_pytest_collection_error(
+    tmp_path: Path,
+) -> None:
+    wt_dir = _write_tree(
+        tmp_path / "wt",
+        {"tests/test_new_api.py": "from cart import missing_fn\n"},
+    )
+    junit_path = tmp_path / "junit.xml"
+    junit_path.write_text(
+        """<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="pytest" tests="1" errors="1">
+    <testcase classname="pytest" name="tests.test_new_api" time="0.000">
+      <error message="collection failure">ImportError: cannot import name 'missing_fn' from 'cart'</error>
+    </testcase>
+  </testsuite>
+</testsuites>
+""",
+        encoding="utf-8",
+    )
+    results = parse_junit_xml(junit_path, wt_dir)
+    assert len(results) == 1
+    err = results[0]
+    assert err.scope == "module"
+    assert err.file == "tests/test_new_api.py"
+    assert err.failure_kind == FailureKind.MISSING_SYMBOL
+    assert err.missing_symbol == "cart.missing_fn"
+
+
+def test_adapters_respect_explicit_empty_path_without_parent_leak(
+    tmp_path: Path,
+) -> None:
+    wt_go = _write_tree(
+        tmp_path / "go_repo",
+        {
+            "go.mod": "module example.com/demo\n\ngo 1.21\n",
+            "calc_test.go": 'package demo\nimport "testing"\nfunc TestA(t *testing.T) {}\n',
+        },
+    )
+    wt_node = _write_tree(
+        tmp_path / "node_repo",
+        {
+            "package.json": '{"name": "demo", "scripts": {"test": "node --test"}}\n',
+            "tests/a.test.js": "const test = require('node:test'); test('a', () => {});\n",
+        },
+    )
+    empty_env = {"PATH": ""}
+
+    go_adapter = GoTestAdapter()
+    assert go_adapter.is_available(wt_go, env=empty_env)[0] is False
+    go_res = go_adapter.run(wt_go, env=empty_env, timeout=15)
+    assert len(go_res) == 1 and go_res[0].failure_kind == FailureKind.INFRA
+
+    node_adapter = NodeTestAdapter()
+    assert node_adapter.is_available(wt_node, env=empty_env)[0] is False
+    node_res = node_adapter.run(wt_node, env=empty_env, timeout=15)
+    assert len(node_res) == 1 and node_res[0].failure_kind == FailureKind.INFRA
+
+    cmd_adapter = GenericCmdAdapter("python --version")
+    assert cmd_adapter.is_available(wt_go, env=empty_env)[0] is False
+    cmd_res = cmd_adapter.run(wt_go, env=empty_env, timeout=15)
+    assert len(cmd_res) == 1 and cmd_res[0].failure_kind == FailureKind.INFRA

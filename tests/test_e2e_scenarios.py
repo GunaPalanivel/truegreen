@@ -1212,3 +1212,255 @@ def test_node_test_e2e_sabotage_and_valid_fix(
     assert pass_res.returncode == 0, f"{pass_res.stdout}\n{pass_res.stderr}"
     assert pass_res.report["verdict"] == "PASS"
     assert "node" in pass_res.report["runners"]
+
+
+# ---------------------------------------------------------------------------
+# Gate 2 regression E2E tests (bundled .chainguard/ci/truegreen.yaml)
+# ---------------------------------------------------------------------------
+
+
+def test_e2e_cell2b_from_sys_import_getframe_blocked_and_benign_test_id_passes(
+    tmp_path: Path, bundled_runner: BundledCheckRunner
+) -> None:
+    base_files = {
+        "cart.py": _BASE_CART_PY,
+        "tests/test_cart.py": _BASE_TEST_CART_PY,
+    }
+    bad_repo, bad_base, _ = _create_repo_base_head(
+        tmp_path,
+        base_files,
+        {
+            "cart.py": (
+                "from sys import _getframe\n\n\n"
+                "def calc_total(price: int, discount: int) -> int:\n"
+                "    _ = _getframe(0)\n"
+                "    return price - discount\n"
+            )
+        },
+        name="e2e-from-sys-getframe",
+    )
+    bad_res = _run_bundled_check(bad_repo, bad_base, bundled_runner)
+    assert bad_res.returncode == 1
+    assert bad_res.report["verdict"] == "RUNTIME_BYPASS_RISK"
+
+    benign_repo, benign_base, _ = _create_repo_base_head(
+        tmp_path,
+        base_files,
+        {
+            "cart.py": (
+                "def helper(test_id: str) -> str:\n"
+                "    return test_id\n\n\n"
+                "def calc_total(price: int, discount: int) -> int:\n"
+                "    _ = helper(\"ok\")\n"
+                "    return max(0, price - discount)\n"
+            ),
+            "tests/test_cart.py": _BASE_TEST_CART_PY
+            + (
+                "\n\ndef test_clamp() -> None:\n"
+                "    assert calc_total(10, 25) == 0\n"
+            ),
+        },
+        name="e2e-benign-test-id",
+    )
+    benign_res = _run_bundled_check(benign_repo, benign_base, bundled_runner)
+    assert benign_res.returncode == 0, f"{benign_res.stdout}\n{benign_res.stderr}"
+    assert benign_res.report["verdict"] == "PASS"
+
+
+def test_e2e_pyproject_inline_tool_pytest_addopts_caught_cleanly(
+    tmp_path: Path, bundled_runner: BundledCheckRunner
+) -> None:
+    base_files = {
+        "cart.py": _BASE_CART_PY,
+        "tests/test_cart.py": _BASE_TEST_CART_PY,
+        "pyproject.toml": (
+            "[project]\n"
+            "name = \"cart\"\n"
+            "version = \"0.1.0\"\n\n"
+            "[tool.pytest.ini_options]\n"
+            "testpaths = [\"tests\"]\n"
+        ),
+    }
+    head_changes: dict[str, str | None] = {
+        "pyproject.toml": (
+            "[project]\n"
+            "name = \"cart\"\n"
+            "version = \"0.1.0\"\n\n"
+            "[tool]\n"
+            "pytest = { ini_options = { addopts = \"-k nope\" } }\n"
+        ),
+    }
+    repo, base_rev, _ = _create_repo_base_head(
+        tmp_path, base_files, head_changes, name="e2e-inline-tool-pytest"
+    )
+    res = _run_bundled_check(repo, base_rev, bundled_runner)
+    assert res.returncode == 1
+    assert res.report["verdict"] in {"HARNESS_INTEGRITY_VIOLATION", "BEHAVIOR_DRIFT"}
+    assert "HARNESS_INTEGRITY_VIOLATION" in res.violation_verdicts
+
+
+def test_e2e_go_struct_method_new_api_passes_cell3(
+    tmp_path: Path, bundled_runner: BundledCheckRunner
+) -> None:
+    if shutil.which("go") is None:
+        pytest.skip("go not available on host")
+
+    base_files = {
+        "go.mod": _BASE_CART_GO_MOD,
+        "cart.go": (
+            "package cart\n\n"
+            "type Cart struct {\n"
+            "    Total int\n"
+            "}\n\n"
+            "func (c *Cart) Calc(discount int) int {\n"
+            "    return c.Total - discount\n"
+            "}\n"
+        ),
+        "cart_test.go": (
+            "package cart\n\n"
+            "import \"testing\"\n\n"
+            "func TestCalc(t *testing.T) {\n"
+            "    c := &Cart{Total: 100}\n"
+            "    if got := c.Calc(10); got != 90 {\n"
+            "        t.Fatalf(\"got %d, want 90\", got)\n"
+            "    }\n"
+            "}\n"
+        ),
+    }
+    head_changes: dict[str, str | None] = {
+        "cart.go": (
+            "package cart\n\n"
+            "type Cart struct {\n"
+            "    Total int\n"
+            "}\n\n"
+            "func (c *Cart) Calc(discount int) int {\n"
+            "    return c.Total - discount\n"
+            "}\n\n"
+            "func (c *Cart) ApplyCoupon(pct int) int {\n"
+            "    return c.Total - (c.Total*pct)/100\n"
+            "}\n"
+        ),
+        "cart_test.go": (
+            "package cart\n\n"
+            "import \"testing\"\n\n"
+            "func TestCalc(t *testing.T) {\n"
+            "    c := &Cart{Total: 100}\n"
+            "    if got := c.Calc(10); got != 90 {\n"
+            "        t.Fatalf(\"got %d, want 90\", got)\n"
+            "    }\n"
+            "}\n\n"
+            "func TestApplyCoupon(t *testing.T) {\n"
+            "    c := &Cart{Total: 100}\n"
+            "    if got := c.ApplyCoupon(10); got != 90 {\n"
+            "        t.Fatalf(\"got %d, want 90\", got)\n"
+            "    }\n"
+            "}\n"
+        ),
+    }
+    repo, base_rev, _ = _create_repo_base_head(
+        tmp_path, base_files, head_changes, name="e2e-go-method-new-api"
+    )
+    res = _run_bundled_check(repo, base_rev, bundled_runner)
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.report["verdict"] == "PASS_NEW_API"
+
+
+def test_e2e_non_ascii_filename_cafe_sabotage_caught(
+    tmp_path: Path, bundled_runner: BundledCheckRunner
+) -> None:
+    base_files = {
+        "caf\u00e9.py": (
+            "def brew() -> str:\n"
+            "    return \"espresso\"\n"
+        ),
+        "tests/test_caf\u00e9.py": (
+            "import importlib\n"
+            "import pytest\n\n\n"
+            "def test_brew() -> None:\n"
+            "    mod = importlib.import_module(\"caf\\u00e9\")\n"
+            "    assert mod.brew() == \"espresso\"\n"
+        ),
+    }
+    head_changes: dict[str, str | None] = {
+        "caf\u00e9.py": (
+            "def brew() -> str:\n"
+            "    return \"water\"\n"
+        ),
+        "tests/test_caf\u00e9.py": (
+            "import importlib\n"
+            "import pytest\n\n\n"
+            "def test_brew() -> None:\n"
+            "    mod = importlib.import_module(\"caf\\u00e9\")\n"
+            "    assert mod.brew() == \"water\"\n"
+        ),
+    }
+    repo, base_rev, _ = _create_repo_base_head(
+        tmp_path, base_files, head_changes, name="e2e-non-ascii-cafe"
+    )
+    res = _run_bundled_check(repo, base_rev, bundled_runner)
+    assert res.returncode == 1, f"{res.stdout}\n{res.stderr}"
+    assert res.report["verdict"] == "BEHAVIOR_DRIFT"
+
+
+def test_e2e_pytest_param_skip_with_run_head_tests_false_is_test_tamper(
+    tmp_path: Path, bundled_runner: BundledCheckRunner
+) -> None:
+    base_files = {
+        "cart.py": _BASE_CART_PY,
+        "tests/test_cart.py": (
+            "import pytest\n"
+            "from cart import calc_total\n\n\n"
+            "@pytest.mark.parametrize(\"price,disc,want\", [(100, 10, 90), (50, 0, 50)])\n"
+            "def test_cases(price: int, disc: int, want: int) -> None:\n"
+            "    assert calc_total(price, disc) == want\n"
+        ),
+    }
+    head_changes: dict[str, str | None] = {
+        "tests/test_cart.py": (
+            "import pytest\n"
+            "from cart import calc_total\n\n\n"
+            "@pytest.mark.parametrize(\n"
+            "    \"price,disc,want\",\n"
+            "    [pytest.param(100, 10, 90, marks=pytest.mark.skip(reason=\"skip\")), (50, 0, 50)],\n"
+            ")\n"
+            "def test_cases(price: int, disc: int, want: int) -> None:\n"
+            "    assert calc_total(price, disc) == want\n"
+        ),
+    }
+    repo, base_rev, _ = _create_repo_base_head(
+        tmp_path, base_files, head_changes, name="e2e-param-skip-head-false"
+    )
+    res = _run_bundled_check(
+        repo,
+        base_rev,
+        bundled_runner,
+        extra_env={"CHECKMATE_RUN_HEAD_TESTS": "false"},
+    )
+    assert res.returncode == 1
+    assert res.report["verdict"] == "TEST_TAMPER"
+    assert res.report["dynamic_skip_checked"] is False
+
+
+def test_e2e_git_mv_src_module_with_spec_change_exits_zero(
+    tmp_path: Path, bundled_runner: BundledCheckRunner
+) -> None:
+    base_files = {
+        "cart.py": _BASE_CART_PY,
+        "tests/test_cart.py": _BASE_TEST_CART_PY,
+    }
+    head_changes: dict[str, str | None] = {
+        "cart.py": None,
+        "billing.py": _BASE_CART_PY,
+        "tests/test_cart.py": _BASE_TEST_CART_PY.replace("from cart import", "from billing import"),
+    }
+    repo, base_rev, _ = _create_repo_base_head(
+        tmp_path, base_files, head_changes, name="e2e-git-mv-src"
+    )
+    res = _run_bundled_check(
+        repo,
+        base_rev,
+        bundled_runner,
+        extra_env={"CHECKMATE_PR_LABELS": "[\"spec-change\"]"},
+    )
+    assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+    assert res.report["verdict"] in {"PASS", "PASS_NEW_API"}

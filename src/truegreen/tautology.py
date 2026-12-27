@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from pathlib import Path
 import re
 from typing import Optional
@@ -17,7 +18,13 @@ _TAUT_JS_TEST_RE = re.compile(
     r"""(?:^|[^\w$])(?:it|test)(?:\.(?:only|skip|concurrent|todo))?\(\s*(['"`])(.+?)\1"""
 )
 _TAUT_JS_SKIP_RE = re.compile(
-    r"(?:\b(?:it|test|describe)\.(?:skip|todo)\s*\(|\b(?:xit|xtest|xdescribe)\s*\()"
+    r"(?:\b(?:it|test|describe|context)\.(?:skip|todo)\s*\(|\b(?:xit|xtest|xdescribe|xcontext)\s*\()"
+)
+_TAUT_JS_SUITE_SKIP_RE = re.compile(
+    r"""(?:^|[^\w$])(?:(?:describe|context)\.(?:skip|todo)|x(?:describe|context))\s*\(\s*(?:(['"`])(.+?)\1)?"""
+)
+_TAUT_JS_XTEST_RE = re.compile(
+    r"""(?:^|[^\w$])(?:xit|xtest)\s*\(\s*(['"`])(.+?)\1"""
 )
 _TAUT_JS_ASSERT_RE = re.compile(r"\b(?:expect|assert)\s*(?:\.\w+\s*)?\(")
 _TAUT_JS_LITERAL_ASSERT_RE = re.compile(
@@ -26,7 +33,7 @@ _TAUT_JS_LITERAL_ASSERT_RE = re.compile(
 _TAUT_JS_MOCK_RE = re.compile(
     r"""\b(?:jest|vi)\.(?:mock|doMock|spyOn)\(\s*(['"`])([^'"`]+)\1"""
 )
-_TAUT_RUST_IGNORE_RE = re.compile(r"^\s*#\s*\[\s*ignore\b")
+_TAUT_RUST_IGNORE_RE = re.compile(r"^\s*#\s*\[\s*ignore\b", re.MULTILINE)
 
 
 def _taut_strip_param(test_name: str) -> str:
@@ -61,6 +68,72 @@ def _taut_is_skip_decorator(dec: ast.AST) -> Optional[str]:
         ):
             return dotted
     return None
+
+
+def _taut_extract_param_skip_marks(dec: ast.AST) -> list[str]:
+    if not isinstance(dec, ast.Call):
+        return []
+    func_name = _taut_dotted_name(dec.func) or ""
+    if func_name != "parametrize" and not func_name.endswith(".parametrize"):
+        return []
+
+    found: list[str] = []
+    roots: list[ast.AST] = [*dec.args, *(kw.value for kw in dec.keywords)]
+    for root in roots:
+        for node in ast.walk(root):
+            if not isinstance(node, ast.Call):
+                continue
+            cname = _taut_dotted_name(node.func) or ""
+            if cname != "param" and not cname.endswith(".param"):
+                continue
+            for kw in node.keywords:
+                if kw.arg != "marks":
+                    continue
+                candidates = (
+                    list(kw.value.elts)
+                    if isinstance(kw.value, (ast.List, ast.Tuple, ast.Set))
+                    else [kw.value]
+                )
+                for cand in candidates:
+                    reason = _taut_is_skip_decorator(cand)
+                    if reason:
+                        found.append(reason)
+    return found
+
+
+def _taut_collect_js_skipped_suite_blocks(
+    source: str,
+) -> list[tuple[Optional[str], int, str]]:
+    lines = source.splitlines()
+    blocks: list[tuple[Optional[str], int, str]] = []
+    idx = 0
+    while idx < len(lines):
+        m = _TAUT_JS_SUITE_SKIP_RE.search(lines[idx])
+        if m:
+            suite_title = m.group(2)
+            start_ln, end_ln, body = _taut_extract_brace_block(lines, idx)
+            blocks.append((suite_title, start_ln, body))
+            idx = max(idx + 1, end_ln)
+        else:
+            idx += 1
+    return blocks
+
+
+def _taut_collect_js_skipped_tests(source: str) -> dict[str, int]:
+    skipped: dict[str, int] = {}
+    for line_no, line in enumerate(source.splitlines(), start=1):
+        if _TAUT_JS_SKIP_RE.search(line):
+            m = _TAUT_JS_TEST_RE.search(line)
+            if m:
+                skipped.setdefault(m.group(2), line_no)
+            else:
+                xm = _TAUT_JS_XTEST_RE.search(line)
+                if xm:
+                    skipped.setdefault(xm.group(2), line_no)
+    for _, start_ln, body in _taut_collect_js_skipped_suite_blocks(source):
+        for bname, rel_ln, _ in _taut_collect_brace_tests(body, "js"):
+            skipped.setdefault(bname, start_ln + rel_ln - 1)
+    return skipped
 
 
 def _taut_collect_py_tests(
@@ -193,6 +266,9 @@ def has_static_skip_marker(
                 reason = _taut_is_skip_decorator(dec)
                 if reason:
                     return f"decorator @{reason}"
+                param_reasons = _taut_extract_param_skip_marks(dec)
+                if param_reasons:
+                    return f"parametrize pytest.param marks={param_reasons[0]}"
         return None
 
     if name.endswith("_test.go"):
@@ -209,10 +285,20 @@ def has_static_skip_marker(
             if _TAUT_JS_SKIP_RE.search(source):
                 return "JS/TS .skip/.todo marker"
             return None
-        target = _taut_strip_param(test_name).split(" > ")[-1]
+        clean_name = _taut_strip_param(test_name)
+        if "::" in clean_name:
+            _, _, clean_name = clean_name.partition("::")
+        parts = [p.strip() for p in clean_name.split(" > ") if p.strip()]
+        target = parts[-1] if parts else clean_name
+        suite_parts = parts[:-1]
         for line in source.splitlines():
             if _TAUT_JS_SKIP_RE.search(line) and target in line:
                 return "JS/TS .skip/.todo marker"
+        for suite_title, _, body in _taut_collect_js_skipped_suite_blocks(source):
+            if suite_parts and suite_title and suite_title not in suite_parts:
+                continue
+            if any(bname == target for bname, _, _ in _taut_collect_brace_tests(body, "js")):
+                return "JS/TS enclosing describe.skip/context.skip marker"
         return None
 
     if _TAUT_RUST_IGNORE_RE.search(source):
@@ -489,18 +575,20 @@ def _taut_py_eq_count(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     return count
 
 
-def _taut_py_skip_set(
+def _taut_py_skip_counts(
     cls: Optional[ast.ClassDef],
     fn: ast.FunctionDef | ast.AsyncFunctionDef,
-) -> set[str]:
-    found: set[str] = set()
+) -> Counter[str]:
+    found: Counter[str] = Counter()
     decs = list(fn.decorator_list)
     if cls is not None:
         decs.extend(cls.decorator_list)
     for dec in decs:
         reason = _taut_is_skip_decorator(dec)
         if reason:
-            found.add(reason)
+            found[reason] += 1
+        for preason in _taut_extract_param_skip_marks(dec):
+            found[f"param:{preason}"] += 1
     return found
 
 
@@ -544,12 +632,12 @@ def check_test_weakening(
             if qname not in head_map:
                 continue
             h_cls, h_fn = head_map[qname]
-            if ast.dump(b_fn) == ast.dump(h_fn) and _taut_py_skip_set(
-                b_cls, b_fn
-            ) == _taut_py_skip_set(h_cls, h_fn):
+            b_skips = _taut_py_skip_counts(b_cls, b_fn)
+            h_skips = _taut_py_skip_counts(h_cls, h_fn)
+            if ast.dump(b_fn) == ast.dump(h_fn) and b_skips == h_skips:
                 continue
 
-            new_skips = _taut_py_skip_set(h_cls, h_fn) - _taut_py_skip_set(b_cls, b_fn)
+            new_skips = h_skips - b_skips
             if new_skips:
                 findings.append(
                     (
@@ -655,11 +743,13 @@ def check_test_weakening(
                     (bname, h_ln, "JS/TS assertion weakened to constant literal check")
                 )
         # Also detect newly skipped test in JS/TS file
-        for line_no, line in enumerate(head_src.splitlines(), start=1):
-            if _TAUT_JS_SKIP_RE.search(line):
-                for bname in b_blocks:
-                    if bname in line and bname not in h_blocks:
-                        findings.append((bname, line_no, "newly added JS/TS .skip/.todo marker"))
+        b_skipped = _taut_collect_js_skipped_tests(base_src)
+        h_skipped = _taut_collect_js_skipped_tests(head_src)
+        for bname in b_blocks:
+            if bname not in b_skipped and bname in h_skipped:
+                findings.append(
+                    (bname, h_skipped[bname], "newly added JS/TS .skip/.todo marker")
+                )
         return findings
 
     return findings

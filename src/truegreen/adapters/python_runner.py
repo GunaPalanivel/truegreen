@@ -388,6 +388,8 @@ class PythonPytestAdapter:
                 env=child_env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15,
                 check=False,
             )
@@ -411,6 +413,8 @@ class PythonPytestAdapter:
                 env=child_env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
             )
@@ -476,6 +480,8 @@ class PythonPytestAdapter:
                     env=child_env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout,
                     check=False,
                 )
@@ -560,6 +566,8 @@ class PythonUnittestAdapter:
                 env=child_env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15,
                 check=False,
             )
@@ -591,6 +599,8 @@ class PythonUnittestAdapter:
                     env=child_env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout,
                     check=False,
                 )
@@ -655,6 +665,8 @@ class PythonUnittestAdapter:
                     env=child_env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout,
                     check=False,
                 )

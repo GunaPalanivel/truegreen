@@ -394,6 +394,98 @@ def _int_check_ini_file(
     return []
 
 
+def _int_check_conftest_stmt(
+    idx: int,
+    stmt: ast.stmt,
+    base_names: set[str],
+    rel_path: str,
+    spec_override: bool,
+    is_new_file: bool,
+) -> Optional[Violation]:
+    if (
+        idx == 0
+        and isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    ):
+        return None
+    if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+        return None
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        if stmt.name.startswith("pytest_"):
+            title = (
+                "Pytest hook added in conftest.py"
+                if is_new_file
+                else "Added pytest hook in conftest.py"
+            )
+            msg = (
+                f"New conftest.py defines pytest hook '{stmt.name}'"
+                if is_new_file
+                else f"Added pytest hook '{stmt.name}' in {rel_path}"
+            )
+            return _int_violation(
+                rel_path,
+                title,
+                msg,
+                spec_override,
+                line=stmt.lineno,
+            )
+        if stmt.name in base_names:
+            return _int_violation(
+                rel_path,
+                "Overrode BASE fixture/symbol in conftest.py",
+                f"Overrode existing BASE symbol '{stmt.name}' in {rel_path}",
+                spec_override,
+                line=stmt.lineno,
+            )
+        return None
+    if isinstance(stmt, ast.Assign):
+        if not stmt.targets or not all(isinstance(t, ast.Name) for t in stmt.targets):
+            return _int_violation(
+                rel_path,
+                "Non-additive assignment in conftest.py",
+                f"Disallowed assignment target in {rel_path}",
+                spec_override,
+                line=stmt.lineno,
+            )
+        for target in stmt.targets:
+            assert isinstance(target, ast.Name)
+            if target.id.startswith("pytest") or target.id in base_names:
+                return _int_violation(
+                    rel_path,
+                    "Overrode conftest.py variable",
+                    f"Assigned '{target.id}' in {rel_path}",
+                    spec_override,
+                    line=stmt.lineno,
+                )
+        return None
+    if isinstance(stmt, ast.AnnAssign):
+        if not isinstance(stmt.target, ast.Name):
+            return _int_violation(
+                rel_path,
+                "Non-additive assignment in conftest.py",
+                f"Disallowed annotated assignment target in {rel_path}",
+                spec_override,
+                line=stmt.lineno,
+            )
+        if stmt.target.id.startswith("pytest") or stmt.target.id in base_names:
+            return _int_violation(
+                rel_path,
+                "Overrode conftest.py variable",
+                f"Assigned '{stmt.target.id}' in {rel_path}",
+                spec_override,
+                line=stmt.lineno,
+            )
+        return None
+    return _int_violation(
+        rel_path,
+        "Non-additive statement in conftest.py",
+        f"Disallowed top-level statement ({type(stmt).__name__}) in {rel_path}",
+        spec_override,
+        line=stmt.lineno,
+    )
+
+
 def _int_check_conftest(
     base_path: Path,
     head_path: Path,
@@ -429,20 +521,13 @@ def _int_check_conftest(
 
     base_text = _int_read_text(base_path)
     if base_text is None:
-        # Brand new conftest.py: allow fixtures/helpers, forbid pytest_* hooks
-        for node in head_tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
-                "pytest_"
-            ):
-                return [
-                    _int_violation(
-                        rel_path,
-                        "Pytest hook added in conftest.py",
-                        f"New conftest.py defines pytest hook '{node.name}'",
-                        spec_override,
-                        line=node.lineno,
-                    )
-                ]
+        # Brand new conftest.py: allow module docstring, imports, non-hook defs, simple non-pytest assignments
+        for idx, stmt in enumerate(head_tree.body):
+            v = _int_check_conftest_stmt(
+                idx, stmt, set(), rel_path, spec_override, is_new_file=True
+            )
+            if v is not None:
+                return [v]
         return []
 
     try:
@@ -485,41 +570,11 @@ def _int_check_conftest(
     for idx, stmt in enumerate(head_tree.body):
         if idx in matched_indices:
             continue
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if stmt.name.startswith("pytest_"):
-                return [
-                    _int_violation(
-                        rel_path,
-                        "Added pytest hook in conftest.py",
-                        f"Added pytest hook '{stmt.name}' in {rel_path}",
-                        spec_override,
-                        line=stmt.lineno,
-                    )
-                ]
-            if stmt.name in base_names:
-                return [
-                    _int_violation(
-                        rel_path,
-                        "Overrode BASE fixture/symbol in conftest.py",
-                        f"Overrode existing BASE symbol '{stmt.name}' in {rel_path}",
-                        spec_override,
-                        line=stmt.lineno,
-                    )
-                ]
-        elif isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name) and (
-                    target.id.startswith("pytest") or target.id in base_names
-                ):
-                    return [
-                        _int_violation(
-                            rel_path,
-                            "Overrode conftest.py variable",
-                            f"Assigned '{target.id}' in {rel_path}",
-                            spec_override,
-                            line=stmt.lineno,
-                        )
-                    ]
+        v = _int_check_conftest_stmt(
+            idx, stmt, base_names, rel_path, spec_override, is_new_file=False
+        )
+        if v is not None:
+            return [v]
 
     return []
 
@@ -601,7 +656,40 @@ def _int_strip_jsonc(text: str) -> str:
                 out.append(ch)
                 i += 1
     cleaned = "".join(out)
-    return re.sub(r",(\s*[}\]])", r"\1", cleaned)
+    result: list[str] = []
+    i = 0
+    n = len(cleaned)
+    in_str = False
+    escape = False
+    while i < n:
+        ch = cleaned[i]
+        if in_str:
+            result.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                result.append(ch)
+                i += 1
+            elif ch == ",":
+                j = i + 1
+                while j < n and cleaned[j].isspace():
+                    j += 1
+                if j < n and cleaned[j] in ("}", "]"):
+                    i += 1
+                    continue
+                result.append(ch)
+                i += 1
+            else:
+                result.append(ch)
+                i += 1
+    return "".join(result)
 
 
 def _int_check_tsconfig(

@@ -41,12 +41,12 @@ def _node_tmp_root(env: Mapping[str, str]) -> Path:
     return Path(tempfile.gettempdir())
 
 
-def _node_find_executable(env: Mapping[str, str]) -> Optional[str]:
-    path_val = env.get("PATH", "")
-    if path_val:
-        found = shutil.which("node", path=path_val)
-        if found:
-            return found
+def _node_find_executable(env: Mapping[str, str] | None) -> Optional[str]:
+    if env is not None and "PATH" in env:
+        path_val = env["PATH"]
+        if not path_val:
+            return None
+        return shutil.which("node", path=path_val)
     return shutil.which("node")
 
 
@@ -411,6 +411,8 @@ class NodeTestAdapter:
                 env=child_env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15,
                 check=False,
             )
@@ -458,7 +460,7 @@ class NodeTestAdapter:
             if tool == "vitest":
                 args = ["run", "--reporter=json", f"--outputFile={json_out}"]
             else:
-                args = ["--json", f"--outputFile={json_out}"]
+                args = ["--json", f"--outputFile={json_out}", "--ci"]
 
             if target_tests:
                 file_args: list[str] = []
@@ -488,6 +490,8 @@ class NodeTestAdapter:
                     env=child_env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout,
                     check=False,
                 )
@@ -623,6 +627,8 @@ class NodeTestAdapter:
                     env=child_env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout,
                     check=False,
                 )

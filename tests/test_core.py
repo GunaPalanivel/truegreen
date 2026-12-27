@@ -366,18 +366,6 @@ def test_sanitize_annotation_text_and_prop() -> None:
     assert all(ord(ch) >= 32 for ch in cleaned_prop)
 
 
-def _split_annotation_tuple(pair: tuple[list[str], list[str]]) -> tuple[list[str], list[str]]:
-    first, second = pair
-    is_ann = lambda lines: any(
-        line.startswith(("::error", "::warning", "::notice")) for line in lines
-    )
-    if is_ann(first) and not is_ann(second):
-        return first, second
-    if is_ann(second) and not is_ann(first):
-        return second, first
-    return first, second
-
-
 def test_format_annotations_caps_at_50_and_orders_severity() -> None:
     violations = [_make_violation(i) for i in range(200)]
     notices = [
@@ -392,7 +380,7 @@ def test_format_annotations_caps_at_50_and_orders_severity() -> None:
         violations=violations,
         notices=notices,
     )
-    capped, overflow = _split_annotation_tuple(format_annotations(report))
+    overflow, capped = format_annotations(report)
 
     assert len(capped) <= 50
     assert len(capped) == 50
@@ -412,7 +400,7 @@ def test_format_annotations_caps_at_50_and_orders_severity() -> None:
             Notice(level="warning", title="W1", message="warn msg"),
         ],
     )
-    small_capped, small_overflow = _split_annotation_tuple(format_annotations(small_report))
+    small_overflow, small_capped = format_annotations(small_report)
     assert small_overflow == []
     kinds = [line.split(" ", 1)[0].lstrip(":") for line in small_capped]
     assert kinds == ["error", "warning", "notice"]

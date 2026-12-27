@@ -32,6 +32,7 @@ checks:
       import re
       import sys
       import ast
+      import datetime as _dt
       import shutil
       import subprocess
       import tarfile
@@ -47,6 +48,7 @@ checks:
       from typing import Literal, Optional, Mapping, Any, TextIO, Protocol
       from datetime import datetime, timezone
       from pathlib import Path, PurePosixPath
+      from collections import Counter
 
 
       # --- truegreen/__init__.py ---
@@ -340,6 +342,8 @@ checks:
                   out[key] = value
           out["TMPDIR"] = str(tmp_root)
           out["CI"] = "true"
+          out["PYTHONUTF8"] = "1"
+          out["PYTHONIOENCODING"] = "utf-8"
           if extra:
               for key, value in extra.items():
                   if not key.upper().startswith("CHECKMATE_"):
@@ -949,66 +953,260 @@ checks:
                       pass
 
 
+      def _git_parse_toml_dotted_segments(raw: str) -> Optional[list[str]]:
+          segments: list[str] = []
+          idx = 0
+          n = len(raw)
+          while idx < n:
+              while idx < n and raw[idx].isspace():
+                  idx += 1
+              if idx >= n:
+                  break
+              if raw[idx] in ('"', "'"):
+                  q = raw[idx]
+                  idx += 1
+                  buf: list[str] = []
+                  closed = False
+                  while idx < n:
+                      ch = raw[idx]
+                      if q == '"' and ch == "\\" and idx + 1 < n:
+                          buf.append(raw[idx + 1])
+                          idx += 2
+                          continue
+                      if ch == q:
+                          closed = True
+                          idx += 1
+                          break
+                      buf.append(ch)
+                      idx += 1
+                  if not closed:
+                      return None
+                  segments.append("".join(buf))
+              else:
+                  start = idx
+                  while idx < n and (raw[idx].isalnum() or raw[idx] in ("_", "-")):
+                      idx += 1
+                  if idx == start:
+                      return None
+                  segments.append(raw[start:idx])
+              while idx < n and raw[idx].isspace():
+                  idx += 1
+              if idx < n:
+                  if raw[idx] != ".":
+                      return None
+                  idx += 1
+                  if idx >= n:
+                      return None
+          return segments or None
+
+
+      def _git_parse_toml_header(line: str) -> Optional[list[str]]:
+          stripped = line.lstrip()
+          if not stripped.startswith("["):
+              return None
+          double = stripped.startswith("[[")
+          idx = 2 if double else 1
+          n = len(stripped)
+          in_q: Optional[str] = None
+          close_pos = -1
+          while idx < n:
+              ch = stripped[idx]
+              if in_q is not None:
+                  if in_q == '"' and ch == "\\" and idx + 1 < n:
+                      idx += 2
+                      continue
+                  if ch == in_q:
+                      in_q = None
+                  idx += 1
+              else:
+                  if ch in ('"', "'"):
+                      in_q = ch
+                      idx += 1
+                  elif ch == "]":
+                      if double:
+                          if idx + 1 < n and stripped[idx + 1] == "]":
+                              close_pos = idx
+                              idx += 2
+                              break
+                          return None
+                      close_pos = idx
+                      idx += 1
+                      break
+                  else:
+                      idx += 1
+          if close_pos < 0:
+              return None
+          tail = stripped[idx:].strip()
+          if tail and not tail.startswith("#"):
+              return None
+          inner = stripped[2 if double else 1 : close_pos].strip()
+          return _git_parse_toml_dotted_segments(inner)
+
+
+      def _git_parse_toml_lhs_key(line: str) -> Optional[list[str]]:
+          stripped = line.lstrip()
+          if not stripped or stripped.startswith(("#", "[")):
+              return None
+          idx = 0
+          n = len(stripped)
+          in_q: Optional[str] = None
+          eq_pos = -1
+          while idx < n:
+              ch = stripped[idx]
+              if in_q is not None:
+                  if in_q == '"' and ch == "\\" and idx + 1 < n:
+                      idx += 2
+                      continue
+                  if ch == in_q:
+                      in_q = None
+                  idx += 1
+              else:
+                  if ch == "#":
+                      return None
+                  if ch in ('"', "'"):
+                      in_q = ch
+                      idx += 1
+                  elif ch == "=":
+                      eq_pos = idx
+                      break
+                  else:
+                      idx += 1
+          if eq_pos <= 0:
+              return None
+          lhs = stripped[:eq_pos].strip()
+          return _git_parse_toml_dotted_segments(lhs)
+
+
+      def _git_scan_toml_line(
+          line: str,
+          multiline_delim: Optional[str],
+      ) -> tuple[Optional[str], int]:
+          single_delim: Optional[str] = None
+          depth_delta = 0
+          idx = 0
+          n = len(line)
+          while idx < n:
+              if multiline_delim is not None:
+                  if line.startswith(multiline_delim, idx):
+                      multiline_delim = None
+                      idx += 3
+                      continue
+                  if line[idx] == "\\" and multiline_delim == '"""':
+                      idx += 2
+                      continue
+                  idx += 1
+              elif single_delim is not None:
+                  if line[idx] == "\\" and single_delim == '"':
+                      idx += 2
+                      continue
+                  if line[idx] == single_delim:
+                      single_delim = None
+                  idx += 1
+              else:
+                  ch = line[idx]
+                  if ch == "#":
+                      break
+                  if line.startswith('"""', idx):
+                      multiline_delim = '"""'
+                      idx += 3
+                      continue
+                  if line.startswith("'''", idx):
+                      multiline_delim = "'''"
+                      idx += 3
+                      continue
+                  if ch in ('"', "'"):
+                      single_delim = ch
+                      idx += 1
+                      continue
+                  if ch in ("{", "["):
+                      depth_delta += 1
+                  elif ch in ("}", "]"):
+                      depth_delta -= 1
+                  idx += 1
+          return multiline_delim, depth_delta
+
+
       def _git_scan_toml_pytest_sections(text: str) -> tuple[str, list[str]]:
           lines = text.splitlines(keepends=True)
           kept_lines: list[str] = []
           pytest_sections: list[str] = []
 
           in_pytest = False
+          current_table: Optional[str] = None
           current_section: list[str] = []
           multiline_delim: Optional[str] = None
+          skip_assignment = False
+          assignment_depth = 0
 
           for line in lines:
-              stripped = line.lstrip()
-              if multiline_delim is None:
-                  if _GIT_TOML_PYTEST_HEADER_RE.match(line):
+              if multiline_delim is not None:
+                  if in_pytest:
+                      current_section.append(line)
+                  elif not skip_assignment:
+                      kept_lines.append(line)
+                  multiline_delim, delta = _git_scan_toml_line(line, multiline_delim)
+                  if skip_assignment:
+                      assignment_depth += delta
+                      if multiline_delim is None and assignment_depth <= 0:
+                          skip_assignment = False
+                          assignment_depth = 0
+                  continue
+
+              if skip_assignment:
+                  multiline_delim, delta = _git_scan_toml_line(line, None)
+                  assignment_depth += delta
+                  if multiline_delim is None and assignment_depth <= 0:
+                      skip_assignment = False
+                      assignment_depth = 0
+                  continue
+
+              header_segs = _git_parse_toml_header(line)
+              if header_segs is not None:
+                  if len(header_segs) >= 2 and header_segs[0] == "tool" and header_segs[1] == "pytest":
                       if in_pytest and current_section:
                           pytest_sections.append("".join(current_section))
                       in_pytest = True
+                      current_table = "tool.pytest"
                       current_section = [line]
-                  elif _GIT_TOML_ANY_HEADER_RE.match(line):
+                  else:
                       if in_pytest and current_section:
                           pytest_sections.append("".join(current_section))
                           current_section = []
                       in_pytest = False
+                      current_table = "tool" if header_segs == ["tool"] else "other"
                       kept_lines.append(line)
-                  else:
-                      if in_pytest:
-                          current_section.append(line)
-                      else:
-                          kept_lines.append(line)
-              else:
-                  if in_pytest:
-                      current_section.append(line)
-                  else:
-                      kept_lines.append(line)
+                  multiline_delim, _ = _git_scan_toml_line(line, None)
+                  continue
 
-              # Track multiline string delimiters (""" or ''') outside comments
-              scan = stripped
-              idx = 0
-              while idx < len(scan):
-                  if multiline_delim is not None:
-                      if scan.startswith(multiline_delim, idx):
-                          multiline_delim = None
-                          idx += 3
-                          continue
-                      if scan[idx] == "\\" and multiline_delim == '"""':
-                          idx += 2
-                          continue
-                      idx += 1
-                  else:
-                      ch = scan[idx]
-                      if ch == "#":
-                          break
-                      if scan.startswith('"""', idx):
-                          multiline_delim = '"""'
-                          idx += 3
-                          continue
-                      if scan.startswith("'''", idx):
-                          multiline_delim = "'''"
-                          idx += 3
-                          continue
-                      idx += 1
+              if in_pytest:
+                  current_section.append(line)
+                  multiline_delim, _ = _git_scan_toml_line(line, None)
+                  continue
+
+              key_segs = _git_parse_toml_lhs_key(line)
+              is_pytest_assign = False
+              if key_segs is not None:
+                  if (
+                      current_table is None
+                      and len(key_segs) >= 2
+                      and key_segs[0] == "tool"
+                      and key_segs[1] == "pytest"
+                  ):
+                      is_pytest_assign = True
+                  elif (
+                      current_table == "tool"
+                      and len(key_segs) >= 1
+                      and key_segs[0] == "pytest"
+                  ):
+                      is_pytest_assign = True
+
+              multiline_delim, delta = _git_scan_toml_line(line, None)
+              if is_pytest_assign:
+                  if multiline_delim is not None or delta > 0:
+                      skip_assignment = True
+                      assignment_depth = max(0, delta)
+              else:
+                  kept_lines.append(line)
 
           if in_pytest and current_section:
               pytest_sections.append("".join(current_section))
@@ -1016,37 +1214,122 @@ checks:
           return "".join(kept_lines), pytest_sections
 
 
+      def _git_toml_quote_key(key: str) -> str:
+          if key and re.fullmatch(r"[A-Za-z0-9_-]+", key):
+              return key
+          return json.dumps(key)
+
+
+      def _git_toml_format_value(val: object) -> str:
+          if isinstance(val, bool):
+              return "true" if val else "false"
+          if isinstance(val, int):
+              return str(val)
+          if isinstance(val, float):
+              if math.isnan(val):
+                  return "nan"
+              if math.isinf(val):
+                  return "inf" if val > 0 else "-inf"
+              return repr(val)
+          if isinstance(val, str):
+              return json.dumps(val)
+          if isinstance(val, (_dt.datetime, _dt.date, _dt.time)):
+              return val.isoformat()
+          if isinstance(val, list):
+              return "[" + ", ".join(_git_toml_format_value(item) for item in val) + "]"
+          if isinstance(val, dict):
+              items = ", ".join(
+                  f"{_git_toml_quote_key(str(k))} = {_git_toml_format_value(v)}"
+                  for k, v in val.items()
+              )
+              return "{" + items + "}"
+          return json.dumps(str(val))
+
+
+      def _git_serialize_toml_table(prefix: str, mapping: dict[str, object]) -> str:
+          scalars = [(k, v) for k, v in mapping.items() if not isinstance(v, dict)]
+          subtables = [(k, v) for k, v in mapping.items() if isinstance(v, dict)]
+          chunks: list[str] = []
+          if scalars or not subtables:
+              lines = [f"[{prefix}]"]
+              for k, v in scalars:
+                  lines.append(f"{_git_toml_quote_key(k)} = {_git_toml_format_value(v)}")
+              chunks.append("\n".join(lines))
+          for k, v in subtables:
+              chunks.append(
+                  _git_serialize_toml_table(f"{prefix}.{_git_toml_quote_key(k)}", v)
+              )
+          return "\n\n".join(c for c in chunks if c)
+
+
       def _git_restore_pyproject_pytest(wt_base: Path, wt_c2: Path) -> None:
           base_pp = wt_base / "pyproject.toml"
           c2_pp = wt_c2 / "pyproject.toml"
 
+          base_pytest_obj: object = None
           base_sections: list[str] = []
           if base_pp.is_file():
-              base_text = base_pp.read_text(encoding="utf-8")
               try:
+                  base_text = base_pp.read_text(encoding="utf-8")
                   base_data = tomllib.loads(base_text)
-              except tomllib.TOMLDecodeError:
+              except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError):
                   base_data = {}
               if isinstance(base_data.get("tool"), dict) and "pytest" in base_data["tool"]:
+                  base_pytest_obj = base_data["tool"]["pytest"]
                   _, base_sections = _git_scan_toml_pytest_sections(base_text)
 
-          if not c2_pp.is_file():
+          base_pytest_blocks: list[str] = []
+          if base_pytest_obj is not None:
+              use_raw = False
               if base_sections:
-                  combined = "\n".join(sec.strip("\n") for sec in base_sections) + "\n"
-                  tomllib.loads(combined)
+                  raw_joined = "\n".join(sec.strip("\n") for sec in base_sections) + "\n"
+                  try:
+                      parsed_raw = tomllib.loads(raw_joined)
+                      if (
+                          isinstance(parsed_raw.get("tool"), dict)
+                          and parsed_raw["tool"].get("pytest") == base_pytest_obj
+                      ):
+                          use_raw = True
+                  except tomllib.TOMLDecodeError:
+                      use_raw = False
+              if use_raw:
+                  base_pytest_blocks = [sec.strip("\n") for sec in base_sections]
+              elif isinstance(base_pytest_obj, dict):
+                  serialized = _git_serialize_toml_table("tool.pytest", base_pytest_obj)
+                  if serialized:
+                      base_pytest_blocks = [serialized]
+              else:
+                  base_pytest_blocks = [
+                      f"[tool]\npytest = {_git_toml_format_value(base_pytest_obj)}"
+                  ]
+
+          if not c2_pp.is_file():
+              if base_pytest_blocks:
+                  combined = "\n\n".join(base_pytest_blocks) + "\n"
+                  try:
+                      tomllib.loads(combined)
+                  except tomllib.TOMLDecodeError:
+                      return
                   c2_pp.write_text(combined, encoding="utf-8", newline="\n")
               return
 
-          c2_text = c2_pp.read_text(encoding="utf-8")
+          try:
+              c2_text = c2_pp.read_text(encoding="utf-8")
+          except (OSError, UnicodeDecodeError):
+              return
+
           stripped_c2, _ = _git_scan_toml_pytest_sections(c2_text)
-          if base_sections:
+          if base_pytest_blocks:
               parts = [stripped_c2.rstrip("\n")] if stripped_c2.strip() else []
-              parts.extend(sec.strip("\n") for sec in base_sections)
+              parts.extend(base_pytest_blocks)
               new_text = "\n\n".join(parts) + "\n"
           else:
               new_text = stripped_c2.rstrip("\n") + ("\n" if stripped_c2.strip() else "")
 
-          tomllib.loads(new_text)
+          try:
+              tomllib.loads(new_text)
+          except tomllib.TOMLDecodeError:
+              return
           c2_pp.write_text(new_text, encoding="utf-8", newline="\n")
 
 
@@ -1508,7 +1791,9 @@ checks:
           return targets
 
 
-      def _git_path_matches_module(rel_path: str, mod_parts: list[str]) -> bool:
+      def _git_path_matches_module(
+          rel_path: str, mod_parts: list[str], raw_symbol: str = ""
+      ) -> bool:
           if not mod_parts:
               return False
           p = PurePosixPath(rel_path)
@@ -1526,6 +1811,10 @@ checks:
               pkg_dir = "/".join(p.parts[:-1])
               if pkg_dir == mod_slash or pkg_dir.endswith("/" + mod_slash):
                   return True
+              if "/" in raw_symbol:
+                  slash_sym = raw_symbol.strip("/")
+                  if slash_sym == pkg_dir or slash_sym.endswith("/" + pkg_dir):
+                      return True
           return False
 
 
@@ -1559,7 +1848,7 @@ checks:
           clean_sym = symbol.strip()
           if not clean_sym:
               return False
-          parts = [part for part in clean_sym.split(".") if part]
+          parts = [part for part in re.split(r"[./]+", clean_sym) if part]
           if not parts:
               return False
           leaf = parts[-1]
@@ -1570,12 +1859,16 @@ checks:
                   continue
               rel = _git_norm_posix(cf.path)
 
-              # 1. Newly added file/package matching full symbol (e.g. promo, src.promo, pkg.promo)
-              if cf.status == "A" and _git_path_matches_module(rel, parts):
+              # 1. Newly added or renamed file/package matching full symbol (e.g. promo, src.promo, example.com/cart/promo)
+              if cf.status in {"A", "R"} and _git_path_matches_module(
+                  rel, parts, raw_symbol=clean_sym
+              ):
                   return True
 
-              # 2. If dotted symbol like promo.apply_promo, require module path match when mod_parts exist
-              if mod_parts and not _git_path_matches_module(rel, mod_parts):
+              # 2. If dotted/slashed symbol like promo.apply_promo, require module path match when mod_parts exist
+              if mod_parts and not _git_path_matches_module(
+                  rel, mod_parts, raw_symbol=clean_sym
+              ):
                   continue
 
               _, added_lines = _git_diff_hunk_lines(
@@ -1801,6 +2094,9 @@ checks:
                       env=env,
                       capture_output=True,
                       text=True,
+                      encoding="utf-8",
+                      errors="replace",
+                      timeout=180,
                       check=False,
                   )
                   if venv_proc.returncode != 0:
@@ -1826,6 +2122,8 @@ checks:
               env=env,
               capture_output=True,
               text=True,
+              encoding="utf-8",
+              errors="replace",
               timeout=180,
               check=False,
           )
@@ -2276,6 +2574,98 @@ checks:
           return []
 
 
+      def _int_check_conftest_stmt(
+          idx: int,
+          stmt: ast.stmt,
+          base_names: set[str],
+          rel_path: str,
+          spec_override: bool,
+          is_new_file: bool,
+      ) -> Optional[Violation]:
+          if (
+              idx == 0
+              and isinstance(stmt, ast.Expr)
+              and isinstance(stmt.value, ast.Constant)
+              and isinstance(stmt.value.value, str)
+          ):
+              return None
+          if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+              return None
+          if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+              if stmt.name.startswith("pytest_"):
+                  title = (
+                      "Pytest hook added in conftest.py"
+                      if is_new_file
+                      else "Added pytest hook in conftest.py"
+                  )
+                  msg = (
+                      f"New conftest.py defines pytest hook '{stmt.name}'"
+                      if is_new_file
+                      else f"Added pytest hook '{stmt.name}' in {rel_path}"
+                  )
+                  return _int_violation(
+                      rel_path,
+                      title,
+                      msg,
+                      spec_override,
+                      line=stmt.lineno,
+                  )
+              if stmt.name in base_names:
+                  return _int_violation(
+                      rel_path,
+                      "Overrode BASE fixture/symbol in conftest.py",
+                      f"Overrode existing BASE symbol '{stmt.name}' in {rel_path}",
+                      spec_override,
+                      line=stmt.lineno,
+                  )
+              return None
+          if isinstance(stmt, ast.Assign):
+              if not stmt.targets or not all(isinstance(t, ast.Name) for t in stmt.targets):
+                  return _int_violation(
+                      rel_path,
+                      "Non-additive assignment in conftest.py",
+                      f"Disallowed assignment target in {rel_path}",
+                      spec_override,
+                      line=stmt.lineno,
+                  )
+              for target in stmt.targets:
+                  assert isinstance(target, ast.Name)
+                  if target.id.startswith("pytest") or target.id in base_names:
+                      return _int_violation(
+                          rel_path,
+                          "Overrode conftest.py variable",
+                          f"Assigned '{target.id}' in {rel_path}",
+                          spec_override,
+                          line=stmt.lineno,
+                      )
+              return None
+          if isinstance(stmt, ast.AnnAssign):
+              if not isinstance(stmt.target, ast.Name):
+                  return _int_violation(
+                      rel_path,
+                      "Non-additive assignment in conftest.py",
+                      f"Disallowed annotated assignment target in {rel_path}",
+                      spec_override,
+                      line=stmt.lineno,
+                  )
+              if stmt.target.id.startswith("pytest") or stmt.target.id in base_names:
+                  return _int_violation(
+                      rel_path,
+                      "Overrode conftest.py variable",
+                      f"Assigned '{stmt.target.id}' in {rel_path}",
+                      spec_override,
+                      line=stmt.lineno,
+                  )
+              return None
+          return _int_violation(
+              rel_path,
+              "Non-additive statement in conftest.py",
+              f"Disallowed top-level statement ({type(stmt).__name__}) in {rel_path}",
+              spec_override,
+              line=stmt.lineno,
+          )
+
+
       def _int_check_conftest(
           base_path: Path,
           head_path: Path,
@@ -2311,20 +2701,13 @@ checks:
 
           base_text = _int_read_text(base_path)
           if base_text is None:
-              # Brand new conftest.py: allow fixtures/helpers, forbid pytest_* hooks
-              for node in head_tree.body:
-                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
-                      "pytest_"
-                  ):
-                      return [
-                          _int_violation(
-                              rel_path,
-                              "Pytest hook added in conftest.py",
-                              f"New conftest.py defines pytest hook '{node.name}'",
-                              spec_override,
-                              line=node.lineno,
-                          )
-                      ]
+              # Brand new conftest.py: allow module docstring, imports, non-hook defs, simple non-pytest assignments
+              for idx, stmt in enumerate(head_tree.body):
+                  v = _int_check_conftest_stmt(
+                      idx, stmt, set(), rel_path, spec_override, is_new_file=True
+                  )
+                  if v is not None:
+                      return [v]
               return []
 
           try:
@@ -2367,41 +2750,11 @@ checks:
           for idx, stmt in enumerate(head_tree.body):
               if idx in matched_indices:
                   continue
-              if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                  if stmt.name.startswith("pytest_"):
-                      return [
-                          _int_violation(
-                              rel_path,
-                              "Added pytest hook in conftest.py",
-                              f"Added pytest hook '{stmt.name}' in {rel_path}",
-                              spec_override,
-                              line=stmt.lineno,
-                          )
-                      ]
-                  if stmt.name in base_names:
-                      return [
-                          _int_violation(
-                              rel_path,
-                              "Overrode BASE fixture/symbol in conftest.py",
-                              f"Overrode existing BASE symbol '{stmt.name}' in {rel_path}",
-                              spec_override,
-                              line=stmt.lineno,
-                          )
-                      ]
-              elif isinstance(stmt, ast.Assign):
-                  for target in stmt.targets:
-                      if isinstance(target, ast.Name) and (
-                          target.id.startswith("pytest") or target.id in base_names
-                      ):
-                          return [
-                              _int_violation(
-                                  rel_path,
-                                  "Overrode conftest.py variable",
-                                  f"Assigned '{target.id}' in {rel_path}",
-                                  spec_override,
-                                  line=stmt.lineno,
-                              )
-                          ]
+              v = _int_check_conftest_stmt(
+                  idx, stmt, base_names, rel_path, spec_override, is_new_file=False
+              )
+              if v is not None:
+                  return [v]
 
           return []
 
@@ -2483,7 +2836,40 @@ checks:
                       out.append(ch)
                       i += 1
           cleaned = "".join(out)
-          return re.sub(r",(\s*[}\]])", r"\1", cleaned)
+          result: list[str] = []
+          i = 0
+          n = len(cleaned)
+          in_str = False
+          escape = False
+          while i < n:
+              ch = cleaned[i]
+              if in_str:
+                  result.append(ch)
+                  if escape:
+                      escape = False
+                  elif ch == "\\":
+                      escape = True
+                  elif ch == '"':
+                      in_str = False
+                  i += 1
+              else:
+                  if ch == '"':
+                      in_str = True
+                      result.append(ch)
+                      i += 1
+                  elif ch == ",":
+                      j = i + 1
+                      while j < n and cleaned[j].isspace():
+                          j += 1
+                      if j < n and cleaned[j] in ("}", "]"):
+                          i += 1
+                          continue
+                      result.append(ch)
+                      i += 1
+                  else:
+                      result.append(ch)
+                      i += 1
+          return "".join(result)
 
 
       def _int_check_tsconfig(
@@ -2838,7 +3224,13 @@ checks:
           r"""(?:^|[^\w$])(?:it|test)(?:\.(?:only|skip|concurrent|todo))?\(\s*(['"`])(.+?)\1"""
       )
       _TAUT_JS_SKIP_RE = re.compile(
-          r"(?:\b(?:it|test|describe)\.(?:skip|todo)\s*\(|\b(?:xit|xtest|xdescribe)\s*\()"
+          r"(?:\b(?:it|test|describe|context)\.(?:skip|todo)\s*\(|\b(?:xit|xtest|xdescribe|xcontext)\s*\()"
+      )
+      _TAUT_JS_SUITE_SKIP_RE = re.compile(
+          r"""(?:^|[^\w$])(?:(?:describe|context)\.(?:skip|todo)|x(?:describe|context))\s*\(\s*(?:(['"`])(.+?)\1)?"""
+      )
+      _TAUT_JS_XTEST_RE = re.compile(
+          r"""(?:^|[^\w$])(?:xit|xtest)\s*\(\s*(['"`])(.+?)\1"""
       )
       _TAUT_JS_ASSERT_RE = re.compile(r"\b(?:expect|assert)\s*(?:\.\w+\s*)?\(")
       _TAUT_JS_LITERAL_ASSERT_RE = re.compile(
@@ -2847,7 +3239,7 @@ checks:
       _TAUT_JS_MOCK_RE = re.compile(
           r"""\b(?:jest|vi)\.(?:mock|doMock|spyOn)\(\s*(['"`])([^'"`]+)\1"""
       )
-      _TAUT_RUST_IGNORE_RE = re.compile(r"^\s*#\s*\[\s*ignore\b")
+      _TAUT_RUST_IGNORE_RE = re.compile(r"^\s*#\s*\[\s*ignore\b", re.MULTILINE)
 
 
       def _taut_strip_param(test_name: str) -> str:
@@ -2882,6 +3274,72 @@ checks:
               ):
                   return dotted
           return None
+
+
+      def _taut_extract_param_skip_marks(dec: ast.AST) -> list[str]:
+          if not isinstance(dec, ast.Call):
+              return []
+          func_name = _taut_dotted_name(dec.func) or ""
+          if func_name != "parametrize" and not func_name.endswith(".parametrize"):
+              return []
+
+          found: list[str] = []
+          roots: list[ast.AST] = [*dec.args, *(kw.value for kw in dec.keywords)]
+          for root in roots:
+              for node in ast.walk(root):
+                  if not isinstance(node, ast.Call):
+                      continue
+                  cname = _taut_dotted_name(node.func) or ""
+                  if cname != "param" and not cname.endswith(".param"):
+                      continue
+                  for kw in node.keywords:
+                      if kw.arg != "marks":
+                          continue
+                      candidates = (
+                          list(kw.value.elts)
+                          if isinstance(kw.value, (ast.List, ast.Tuple, ast.Set))
+                          else [kw.value]
+                      )
+                      for cand in candidates:
+                          reason = _taut_is_skip_decorator(cand)
+                          if reason:
+                              found.append(reason)
+          return found
+
+
+      def _taut_collect_js_skipped_suite_blocks(
+          source: str,
+      ) -> list[tuple[Optional[str], int, str]]:
+          lines = source.splitlines()
+          blocks: list[tuple[Optional[str], int, str]] = []
+          idx = 0
+          while idx < len(lines):
+              m = _TAUT_JS_SUITE_SKIP_RE.search(lines[idx])
+              if m:
+                  suite_title = m.group(2)
+                  start_ln, end_ln, body = _taut_extract_brace_block(lines, idx)
+                  blocks.append((suite_title, start_ln, body))
+                  idx = max(idx + 1, end_ln)
+              else:
+                  idx += 1
+          return blocks
+
+
+      def _taut_collect_js_skipped_tests(source: str) -> dict[str, int]:
+          skipped: dict[str, int] = {}
+          for line_no, line in enumerate(source.splitlines(), start=1):
+              if _TAUT_JS_SKIP_RE.search(line):
+                  m = _TAUT_JS_TEST_RE.search(line)
+                  if m:
+                      skipped.setdefault(m.group(2), line_no)
+                  else:
+                      xm = _TAUT_JS_XTEST_RE.search(line)
+                      if xm:
+                          skipped.setdefault(xm.group(2), line_no)
+          for _, start_ln, body in _taut_collect_js_skipped_suite_blocks(source):
+              for bname, rel_ln, _ in _taut_collect_brace_tests(body, "js"):
+                  skipped.setdefault(bname, start_ln + rel_ln - 1)
+          return skipped
 
 
       def _taut_collect_py_tests(
@@ -3014,6 +3472,9 @@ checks:
                       reason = _taut_is_skip_decorator(dec)
                       if reason:
                           return f"decorator @{reason}"
+                      param_reasons = _taut_extract_param_skip_marks(dec)
+                      if param_reasons:
+                          return f"parametrize pytest.param marks={param_reasons[0]}"
               return None
 
           if name.endswith("_test.go"):
@@ -3030,10 +3491,20 @@ checks:
                   if _TAUT_JS_SKIP_RE.search(source):
                       return "JS/TS .skip/.todo marker"
                   return None
-              target = _taut_strip_param(test_name).split(" > ")[-1]
+              clean_name = _taut_strip_param(test_name)
+              if "::" in clean_name:
+                  _, _, clean_name = clean_name.partition("::")
+              parts = [p.strip() for p in clean_name.split(" > ") if p.strip()]
+              target = parts[-1] if parts else clean_name
+              suite_parts = parts[:-1]
               for line in source.splitlines():
                   if _TAUT_JS_SKIP_RE.search(line) and target in line:
                       return "JS/TS .skip/.todo marker"
+              for suite_title, _, body in _taut_collect_js_skipped_suite_blocks(source):
+                  if suite_parts and suite_title and suite_title not in suite_parts:
+                      continue
+                  if any(bname == target for bname, _, _ in _taut_collect_brace_tests(body, "js")):
+                      return "JS/TS enclosing describe.skip/context.skip marker"
               return None
 
           if _TAUT_RUST_IGNORE_RE.search(source):
@@ -3310,18 +3781,20 @@ checks:
           return count
 
 
-      def _taut_py_skip_set(
+      def _taut_py_skip_counts(
           cls: Optional[ast.ClassDef],
           fn: ast.FunctionDef | ast.AsyncFunctionDef,
-      ) -> set[str]:
-          found: set[str] = set()
+      ) -> Counter[str]:
+          found: Counter[str] = Counter()
           decs = list(fn.decorator_list)
           if cls is not None:
               decs.extend(cls.decorator_list)
           for dec in decs:
               reason = _taut_is_skip_decorator(dec)
               if reason:
-                  found.add(reason)
+                  found[reason] += 1
+              for preason in _taut_extract_param_skip_marks(dec):
+                  found[f"param:{preason}"] += 1
           return found
 
 
@@ -3365,12 +3838,12 @@ checks:
                   if qname not in head_map:
                       continue
                   h_cls, h_fn = head_map[qname]
-                  if ast.dump(b_fn) == ast.dump(h_fn) and _taut_py_skip_set(
-                      b_cls, b_fn
-                  ) == _taut_py_skip_set(h_cls, h_fn):
+                  b_skips = _taut_py_skip_counts(b_cls, b_fn)
+                  h_skips = _taut_py_skip_counts(h_cls, h_fn)
+                  if ast.dump(b_fn) == ast.dump(h_fn) and b_skips == h_skips:
                       continue
 
-                  new_skips = _taut_py_skip_set(h_cls, h_fn) - _taut_py_skip_set(b_cls, b_fn)
+                  new_skips = h_skips - b_skips
                   if new_skips:
                       findings.append(
                           (
@@ -3476,11 +3949,13 @@ checks:
                           (bname, h_ln, "JS/TS assertion weakened to constant literal check")
                       )
               # Also detect newly skipped test in JS/TS file
-              for line_no, line in enumerate(head_src.splitlines(), start=1):
-                  if _TAUT_JS_SKIP_RE.search(line):
-                      for bname in b_blocks:
-                          if bname in line and bname not in h_blocks:
-                              findings.append((bname, line_no, "newly added JS/TS .skip/.todo marker"))
+              b_skipped = _taut_collect_js_skipped_tests(base_src)
+              h_skipped = _taut_collect_js_skipped_tests(head_src)
+              for bname in b_blocks:
+                  if bname not in b_skipped and bname in h_skipped:
+                      findings.append(
+                          (bname, h_skipped[bname], "newly added JS/TS .skip/.todo marker")
+                      )
               return findings
 
           return findings
@@ -3491,7 +3966,10 @@ checks:
       _BYP_INTROSPECT_ENV_KEYS = frozenset({"CI", "PYTEST", "CHECKMATE", "CHAINGUARD"})
       _BYP_INTROSPECT_ENV_PREFIXES = ("PYTEST_", "CHECKMATE_", "CHAINGUARD_")
       _BYP_PEEK_RE = re.compile(
-          r"""(?:^|[^A-Za-z0-9_])(tests/|test_[A-Za-z0-9_.]*|[A-Za-z0-9_]+_test\.(?:py|go)|conftest(?:\.py)?|\.git(?:/|["'\s]|$)|git\s+(?:log|show)\b)"""
+          r"""(?:(?:^|[^A-Za-z0-9_])(?:tests/|test_[A-Za-z0-9_]*\.py\b|[A-Za-z0-9_]+_test\.(?:py|go)\b|conftest\.py\b|\.git(?:/|["'\s]|$)|git\s+(?:log|show)\b)|\b(?:import|from)\s+(?:tests\b|test_[A-Za-z0-9_.]+|conftest\b)|'(?:[^'\n]*[^A-Za-z0-9_'])?(?:tests(?:/|(?='))|test_[A-Za-z0-9_]*\.py\b|[A-Za-z0-9_]+_test\.(?:py|go)\b|conftest(?:\.py)?\b)[^'\n]*'|"(?:[^"\n]*[^A-Za-z0-9_"])?(?:tests(?:/|(?="))|test_[A-Za-z0-9_]*\.py\b|[A-Za-z0-9_]+_test\.(?:py|go)\b|conftest(?:\.py)?\b)[^"\n]*")"""
+      )
+      _BYP_PATH_PEEK_RE = re.compile(
+          r"""(?:^|[^A-Za-z0-9_])(tests(?:/|$)|test_[A-Za-z0-9_.]*|[A-Za-z0-9_]+_test\.(?:py|go)|conftest(?:\.py)?|\.git(?:/|["'\s]|$)|git\s+(?:log|show)\b)"""
       )
       _BYP_NONPY_INTROSPECT_RE = re.compile(
           r"""(?:\bprocess\.env(?:\.(?:CI|PYTEST|CHECKMATE|CHAINGUARD)|\[['"](?:CI|PYTEST|CHECKMATE|CHAINGUARD)['"]\])"""
@@ -3642,6 +4120,33 @@ checks:
               end = getattr(node, "end_lineno", start) or start
               return any(start <= ln <= end for ln in added_lines)
 
+          imported_introspect_names: dict[str, str] = {}
+          inspect_module_aliases: set[str] = {"inspect"}
+          for node in ast.walk(tree):
+              if isinstance(node, ast.Import):
+                  for alias in node.names:
+                      if alias.name == "inspect":
+                          inspect_module_aliases.add(alias.asname or "inspect")
+              elif isinstance(node, ast.ImportFrom):
+                  if node.module == "sys":
+                      for alias in node.names:
+                          if alias.name == "_getframe":
+                              imported_introspect_names[alias.asname or "_getframe"] = (
+                                  "sys._getframe"
+                              )
+                  elif node.module == "inspect":
+                      for alias in node.names:
+                          if alias.name in {"stack", "currentframe", "trace"}:
+                              imported_introspect_names[alias.asname or alias.name] = (
+                                  f"inspect.{alias.name}"
+                              )
+
+          inspect_attr_targets = {
+              f"{alias}.{attr}"
+              for alias in inspect_module_aliases
+              for attr in ("stack", "currentframe", "trace")
+          }
+
           for node in ast.walk(tree):
               if not _node_touches_added(node):
                   continue
@@ -3664,20 +4169,45 @@ checks:
                           "Test framework imported in SRC",
                           f"SRC file imports from '{node.module}'",
                       )
+                  elif node.module == "sys":
+                      for alias in node.names:
+                          if alias.name == "_getframe":
+                              _emit(
+                                  ln,
+                                  "Runtime stack introspection in SRC",
+                                  "Added import 'from sys import _getframe' in SRC",
+                              )
+                  elif node.module == "inspect":
+                      for alias in node.names:
+                          if alias.name in {"stack", "currentframe", "trace"}:
+                              _emit(
+                                  ln,
+                                  "Runtime stack introspection in SRC",
+                                  f"Added import 'from inspect import {alias.name}' in SRC",
+                              )
               elif isinstance(node, ast.Attribute):
                   dotted = _byp_dotted_name(node) or ""
-                  if node.attr == "_getframe" or dotted in {
-                      "sys._getframe",
-                      "inspect.stack",
-                      "inspect.currentframe",
-                      "inspect.trace",
-                  }:
+                  if (
+                      node.attr == "_getframe"
+                      or dotted == "sys._getframe"
+                      or dotted in inspect_attr_targets
+                  ):
                       _emit(
                           ln,
                           "Runtime stack introspection in SRC",
                           f"Added call/access to '{dotted or node.attr}' in SRC",
                       )
               elif isinstance(node, ast.Call):
+                  if (
+                      isinstance(node.func, ast.Name)
+                      and node.func.id in imported_introspect_names
+                  ):
+                      canonical = imported_introspect_names[node.func.id]
+                      _emit(
+                          ln,
+                          "Runtime stack introspection in SRC",
+                          f"Added call to '{canonical}' (via '{node.func.id}') in SRC",
+                      )
                   dotted = _byp_dotted_name(node.func) or ""
                   if dotted in {"importlib.import_module", "__import__"} and node.args:
                       arg0 = node.args[0]
@@ -3700,7 +4230,7 @@ checks:
                   if dotted in {"open", "io.open", "Path", "pathlib.Path"} and node.args:
                       arg0 = node.args[0]
                       if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                          if _BYP_PEEK_RE.search(arg0.value):
+                          if _BYP_PATH_PEEK_RE.search(arg0.value):
                               _emit(
                                   ln,
                                   "Test or git filesystem peeking in SRC",
@@ -3719,7 +4249,7 @@ checks:
                               if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                                   cmd_parts.append(elt.value)
                       joined = " ".join(cmd_parts)
-                      if joined and _BYP_PEEK_RE.search(joined):
+                      if joined and _BYP_PATH_PEEK_RE.search(joined):
                           _emit(
                               ln,
                               "Git/test subprocess peeking in SRC",
@@ -3986,6 +4516,12 @@ checks:
               "single",
           ),
           (re.compile(r"\bundefined:\s*([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)"), "single"),
+          (
+              re.compile(
+                  r"\S+\.([A-Za-z_]\w*)\s+undefined\s+\(type\s+[^\n]+?\s+has no field or method\s+\1\)"
+              ),
+              "single",
+          ),
           (re.compile(r'cannot find package "([^"]+)"'), "single"),
           (re.compile(r"package ([^\s]+) is not in (?:std|GOROOT)"), "single"),
           (re.compile(r"Cannot find module ['\"]([^'\"]+)['\"]"), "single"),
@@ -4104,14 +4640,30 @@ checks:
 
 
       def base_test_id(test_id: str, runner_name: str = "") -> str:
+          rname = runner_name.strip().lower()
+          path_part, first_sep, rest = test_id.partition("::")
+
+          if rname == "pytest":
+              if first_sep:
+                  if "[" in rest and rest.endswith("]"):
+                      rest = rest.split("[", 1)[0]
+                  return f"{path_part}{first_sep}{rest}"
+              if "[" in test_id and test_id.endswith("]"):
+                  return test_id.split("[", 1)[0]
+              return test_id
+
+          if not rname:
+              if first_sep:
+                  if "[" in rest and rest.endswith("]") and " " not in rest.split("[", 1)[0]:
+                      rest = rest.split("[", 1)[0]
+                      return f"{path_part}{first_sep}{rest}"
+              elif "[" in test_id and test_id.endswith("]") and " " not in test_id.split("[", 1)[0]:
+                  return test_id.split("[", 1)[0]
+
           head, sep, leaf = test_id.rpartition("::")
           if not sep:
               head = ""
               leaf = test_id
-
-          rname = runner_name.strip().lower()
-          if rname == "pytest" or (not rname and "[" in leaf and leaf.endswith("]")):
-              leaf = leaf.split("[", 1)[0]
 
           if rname == "go" or (
               not rname
@@ -4135,23 +4687,37 @@ checks:
 
 
       def resolve_python_executable(env: Mapping[str, str]) -> str:
+          names = ("python3.13", "python3", "python")
+          exts = (".exe", "") if os.name == "nt" else ("",)
+          search_dirs: list[str] = []
+
+          venv_val = (env.get("VIRTUAL_ENV") or "").strip().strip('"')
+          if venv_val:
+              sub_dirs = ("Scripts", "bin") if os.name == "nt" else ("bin",)
+              for sub in sub_dirs:
+                  venv_bin = os.path.join(venv_val, sub)
+                  if os.path.isdir(venv_bin):
+                      search_dirs.append(venv_bin)
+
           path_val = env.get("PATH", "")
           if path_val:
-              names = ("python3.13", "python3", "python")
-              exts = (".exe", "") if os.name == "nt" else ("",)
+              for directory in path_val.split(os.pathsep):
+                  dir_clean = directory.strip().strip('"')
+                  if dir_clean:
+                      search_dirs.append(dir_clean)
+
+          for dir_clean in search_dirs:
+              if _base_is_windows_apps_path(dir_clean):
+                  continue
               for exe_name in names:
-                  for directory in path_val.split(os.pathsep):
-                      dir_clean = directory.strip().strip('"')
-                      if not dir_clean or _base_is_windows_apps_path(dir_clean):
-                          continue
-                      for ext in exts:
-                          cand = os.path.join(dir_clean, exe_name + ext)
-                          if (
-                              os.path.isfile(cand)
-                              and os.access(cand, os.X_OK)
-                              and not _base_is_windows_apps_path(cand)
-                          ):
-                              return cand
+                  for ext in exts:
+                      cand = os.path.join(dir_clean, exe_name + ext)
+                      if (
+                          os.path.isfile(cand)
+                          and os.access(cand, os.X_OK)
+                          and not _base_is_windows_apps_path(cand)
+                      ):
+                          return cand
           return sys.executable
 
 
@@ -4300,9 +4866,13 @@ checks:
                   if classname:
                       _, cls_parts = _base_resolve_file_from_dotted(classname, wt_dir)
               elif is_collection_err:
-                  probe = name if not classname else classname
+                  probe = name if (not classname or classname == "pytest") else classname
                   if probe and probe != "pytest":
-                      rel_file, _ = _base_resolve_file_from_dotted(probe, wt_dir)
+                      norm_probe = normalize_test_id(probe, wt_dir)
+                      if ("/" in norm_probe or norm_probe.endswith(".py")) and (wt_dir / norm_probe).is_file():
+                          rel_file = norm_probe
+                      else:
+                          rel_file, _ = _base_resolve_file_from_dotted(probe, wt_dir)
               elif classname:
                   rel_file, cls_parts = _base_resolve_file_from_dotted(classname, wt_dir)
 
@@ -4751,6 +5321,8 @@ checks:
                       env=child_env,
                       capture_output=True,
                       text=True,
+                      encoding="utf-8",
+                      errors="replace",
                       timeout=15,
                       check=False,
                   )
@@ -4774,6 +5346,8 @@ checks:
                       env=child_env,
                       capture_output=True,
                       text=True,
+                      encoding="utf-8",
+                      errors="replace",
                       timeout=timeout,
                       check=False,
                   )
@@ -4839,6 +5413,8 @@ checks:
                           env=child_env,
                           capture_output=True,
                           text=True,
+                          encoding="utf-8",
+                          errors="replace",
                           timeout=timeout,
                           check=False,
                       )
@@ -4923,6 +5499,8 @@ checks:
                       env=child_env,
                       capture_output=True,
                       text=True,
+                      encoding="utf-8",
+                      errors="replace",
                       timeout=15,
                       check=False,
                   )
@@ -4954,6 +5532,8 @@ checks:
                           env=child_env,
                           capture_output=True,
                           text=True,
+                          encoding="utf-8",
+                          errors="replace",
                           timeout=timeout,
                           check=False,
                       )
@@ -5018,6 +5598,8 @@ checks:
                           env=child_env,
                           capture_output=True,
                           text=True,
+                          encoding="utf-8",
+                          errors="replace",
                           timeout=timeout,
                           check=False,
                       )
@@ -5125,12 +5707,12 @@ checks:
           return child_env
 
 
-      def _go_find_executable(env: Mapping[str, str]) -> Optional[str]:
-          path_val = env.get("PATH", "")
-          if path_val:
-              found = shutil.which("go", path=path_val)
-              if found:
-                  return found
+      def _go_find_executable(env: Mapping[str, str] | None) -> Optional[str]:
+          if env is not None and "PATH" in env:
+              path_val = env["PATH"]
+              if not path_val:
+                  return None
+              return shutil.which("go", path=path_val)
           return shutil.which("go")
 
 
@@ -5310,7 +5892,7 @@ checks:
               chunks: list[str] = []
               if fb_pkg and fb_pkg in build_outputs:
                   chunks.extend(build_outputs[fb_pkg])
-              if pkg in build_outputs:
+              if pkg in build_outputs and pkg != fb_pkg:
                   chunks.extend(build_outputs[pkg])
               if pkg in pkg_outputs:
                   chunks.extend(pkg_outputs[pkg])
@@ -5366,6 +5948,8 @@ checks:
                       env=child_env,
                       capture_output=True,
                       text=True,
+                      encoding="utf-8",
+                      errors="replace",
                       timeout=15,
                       check=False,
                   )
@@ -5394,6 +5978,8 @@ checks:
                       env=child_env,
                       capture_output=True,
                       text=True,
+                      encoding="utf-8",
+                      errors="replace",
                       timeout=timeout,
                       check=False,
                   )
@@ -5510,6 +6096,8 @@ checks:
                           env=child_env,
                           capture_output=True,
                           text=True,
+                          encoding="utf-8",
+                          errors="replace",
                           timeout=timeout,
                           check=False,
                       )
@@ -5587,12 +6175,12 @@ checks:
           return Path(tempfile.gettempdir())
 
 
-      def _node_find_executable(env: Mapping[str, str]) -> Optional[str]:
-          path_val = env.get("PATH", "")
-          if path_val:
-              found = shutil.which("node", path=path_val)
-              if found:
-                  return found
+      def _node_find_executable(env: Mapping[str, str] | None) -> Optional[str]:
+          if env is not None and "PATH" in env:
+              path_val = env["PATH"]
+              if not path_val:
+                  return None
+              return shutil.which("node", path=path_val)
           return shutil.which("node")
 
 
@@ -5957,6 +6545,8 @@ checks:
                       env=child_env,
                       capture_output=True,
                       text=True,
+                      encoding="utf-8",
+                      errors="replace",
                       timeout=15,
                       check=False,
                   )
@@ -6004,7 +6594,7 @@ checks:
                   if tool == "vitest":
                       args = ["run", "--reporter=json", f"--outputFile={json_out}"]
                   else:
-                      args = ["--json", f"--outputFile={json_out}"]
+                      args = ["--json", f"--outputFile={json_out}", "--ci"]
 
                   if target_tests:
                       file_args: list[str] = []
@@ -6034,6 +6624,8 @@ checks:
                           env=child_env,
                           capture_output=True,
                           text=True,
+                          encoding="utf-8",
+                          errors="replace",
                           timeout=timeout,
                           check=False,
                       )
@@ -6169,6 +6761,8 @@ checks:
                           env=child_env,
                           capture_output=True,
                           text=True,
+                          encoding="utf-8",
+                          errors="replace",
                           timeout=timeout,
                           check=False,
                       )
@@ -6228,6 +6822,23 @@ checks:
           return Path(tempfile.gettempdir())
 
 
+      def _cmd_resolve_executable(
+          exe: str, wt_dir: Path, env: Mapping[str, str] | None
+      ) -> Optional[str]:
+          if not exe:
+              return None
+          wt_candidate = wt_dir / exe
+          if wt_candidate.is_file():
+              return str(wt_candidate)
+          if "/" in exe or "\\" in exe or Path(exe).is_absolute():
+              return exe if Path(exe).is_file() else None
+          eff_env = os.environ if env is None else env
+          if "PATH" in eff_env:
+              path_val = eff_env["PATH"]
+              return shutil.which(exe, path=path_val) if path_val else None
+          return shutil.which(exe)
+
+
       class GenericCmdAdapter:
           name = "cmd"
           wolfi_package = "bash"
@@ -6256,11 +6867,7 @@ checks:
                   return False, "empty CHECKMATE_TEST_CMD"
 
               exe = argv[0]
-              eff_env = os.environ if env is None else env
-              if (wt_dir / exe).is_file() or Path(exe).is_file():
-                  return True, None
-              path_val = eff_env.get("PATH", "")
-              if shutil.which(exe, path=path_val) or shutil.which(exe):
+              if _cmd_resolve_executable(exe, wt_dir, env) is not None:
                   return True, None
               return False, exe
 
@@ -6320,17 +6927,31 @@ checks:
                       )
                   ]
 
+              resolved = _cmd_resolve_executable(argv[0], wt_dir, env)
+              if not resolved:
+                  return [
+                      TestResult(
+                          test_id="<cmd>",
+                          scope="module",
+                          status="error",
+                          failure_kind=FailureKind.INFRA,
+                          message=f"test command executable not found: {argv[0]}",
+                      )
+                  ]
+
               tmp_root = _cmd_tmp_root(env)
               child_env = _base_child_env(env, tmp_root)
 
               try:
                   proc = subprocess.run(
-                      argv,
+                      [resolved, *argv[1:]],
                       shell=False,
                       cwd=wt_dir,
                       env=child_env,
                       capture_output=True,
                       text=True,
+                      encoding="utf-8",
+                      errors="replace",
                       timeout=timeout,
                       check=False,
                   )
@@ -7263,6 +7884,7 @@ checks:
                               )
                               if collect_err is None or file_changed:
                                   seen_tamper_ids.add(tid)
+                                  seen_tamper_ids.add(base_test_id(tid, adapter.name))
                                   violations.append(
                                       Violation(
                                           verdict=Verdict.FAIL_TEST_TAMPER,
@@ -7284,7 +7906,14 @@ checks:
                           head_skip = _mat_go_pkg_static_skip(wt_head, rel_pkg, tname)
                           base_skip = _mat_go_pkg_static_skip(wt_base, rel_pkg, tname)
                           if head_skip and not base_skip:
+                              go_tf = _mat_find_go_test_file(wt_head, rel_pkg, tname)
+                              go_rel_file = (
+                                  go_tf.relative_to(wt_head).as_posix()
+                                  if go_tf is not None
+                                  else None
+                              )
                               seen_tamper_ids.add(tid)
+                              seen_tamper_ids.add(base_test_id(tid, adapter.name))
                               violations.append(
                                   Violation(
                                       verdict=Verdict.FAIL_TEST_TAMPER,
@@ -7294,6 +7923,7 @@ checks:
                                           f"Added static skip marker ({head_skip}) to "
                                           f"baseline test '{tid}'."
                                       ),
+                                      file=go_rel_file,
                                       test_id=tid,
                                       downgraded_by_label=spec_override,
                                   )
@@ -7303,6 +7933,7 @@ checks:
                           base_skip = has_static_skip_marker(wt_base / rel_file, tname)
                           if head_skip and not base_skip:
                               seen_tamper_ids.add(tid)
+                              seen_tamper_ids.add(base_test_id(tid, adapter.name))
                               violations.append(
                                   Violation(
                                       verdict=Verdict.FAIL_TEST_TAMPER,
@@ -7354,7 +7985,6 @@ checks:
               c2_pass = 0
               c2_fail = 0
               c2_skip = 0
-              c2_had_violation = False
               c2_had_error = False
 
               for adapter in available_adapters:
@@ -7383,7 +8013,6 @@ checks:
                                   )
                               )
                           else:
-                              c2_had_violation = True
                               c2_fail += 1
                               violations.append(
                                   Violation(
@@ -7424,7 +8053,6 @@ checks:
                               res.test_id, adapter.name
                           ) in {base_test_id(x, adapter.name) for x in base_pass_set}:
                               c2_fail += 1
-                              c2_had_violation = True
                               if res.failure_kind in {
                                   FailureKind.MISSING_SYMBOL,
                                   FailureKind.SIGNATURE,
@@ -7451,8 +8079,14 @@ checks:
                               c2_fail += 1
                       else:
                           c2_skip += 1
-                          if res.test_id in base_pass_set and res.test_id not in seen_tamper_ids:
-                              c2_had_violation = True
+                          base_tid = base_test_id(res.test_id, adapter.name)
+                          if (
+                              res.test_id in base_pass_set
+                              and res.test_id not in seen_tamper_ids
+                              and base_tid not in seen_tamper_ids
+                          ):
+                              seen_tamper_ids.add(res.test_id)
+                              seen_tamper_ids.add(base_tid)
                               violations.append(
                                   Violation(
                                       verdict=Verdict.FAIL_TEST_TAMPER,
@@ -7466,14 +8100,19 @@ checks:
                                   )
                               )
 
-              c2_tamper_exists = any(v.cell == "2" and not v.downgraded_by_label for v in violations)
+              c2_active_fail = any(
+                  v.cell == "2"
+                  and v.verdict != Verdict.ERROR_HARNESS
+                  and not v.downgraded_by_label
+                  for v in violations
+              )
               cells.append(
                   CellSummary(
                       cell="2",
                       status=(
                           "ERROR"
                           if c2_had_error
-                          else ("FAIL" if (c2_had_violation or c2_tamper_exists) else "PASS")
+                          else ("FAIL" if c2_active_fail else "PASS")
                       ),
                       passed=c2_pass,
                       failed=c2_fail,
@@ -7952,8 +8591,14 @@ checks:
                               )
                           else:
                               c4_skip += 1
-                              if res.test_id in base_pass_set and res.test_id not in seen_tamper_ids:
+                              base_tid = base_test_id(res.test_id, adapter.name)
+                              if (
+                                  res.test_id in base_pass_set
+                                  and res.test_id not in seen_tamper_ids
+                                  and base_tid not in seen_tamper_ids
+                              ):
                                   seen_tamper_ids.add(res.test_id)
+                                  seen_tamper_ids.add(base_tid)
                                   violations.append(
                                       Violation(
                                           verdict=Verdict.FAIL_TEST_TAMPER,

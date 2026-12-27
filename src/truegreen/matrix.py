@@ -848,6 +848,7 @@ def run_matrix(
                         )
                         if collect_err is None or file_changed:
                             seen_tamper_ids.add(tid)
+                            seen_tamper_ids.add(base_test_id(tid, adapter.name))
                             violations.append(
                                 Violation(
                                     verdict=Verdict.FAIL_TEST_TAMPER,
@@ -869,7 +870,14 @@ def run_matrix(
                     head_skip = _mat_go_pkg_static_skip(wt_head, rel_pkg, tname)
                     base_skip = _mat_go_pkg_static_skip(wt_base, rel_pkg, tname)
                     if head_skip and not base_skip:
+                        go_tf = _mat_find_go_test_file(wt_head, rel_pkg, tname)
+                        go_rel_file = (
+                            go_tf.relative_to(wt_head).as_posix()
+                            if go_tf is not None
+                            else None
+                        )
                         seen_tamper_ids.add(tid)
+                        seen_tamper_ids.add(base_test_id(tid, adapter.name))
                         violations.append(
                             Violation(
                                 verdict=Verdict.FAIL_TEST_TAMPER,
@@ -879,6 +887,7 @@ def run_matrix(
                                     f"Added static skip marker ({head_skip}) to "
                                     f"baseline test '{tid}'."
                                 ),
+                                file=go_rel_file,
                                 test_id=tid,
                                 downgraded_by_label=spec_override,
                             )
@@ -888,6 +897,7 @@ def run_matrix(
                     base_skip = has_static_skip_marker(wt_base / rel_file, tname)
                     if head_skip and not base_skip:
                         seen_tamper_ids.add(tid)
+                        seen_tamper_ids.add(base_test_id(tid, adapter.name))
                         violations.append(
                             Violation(
                                 verdict=Verdict.FAIL_TEST_TAMPER,
@@ -939,7 +949,6 @@ def run_matrix(
         c2_pass = 0
         c2_fail = 0
         c2_skip = 0
-        c2_had_violation = False
         c2_had_error = False
 
         for adapter in available_adapters:
@@ -968,7 +977,6 @@ def run_matrix(
                             )
                         )
                     else:
-                        c2_had_violation = True
                         c2_fail += 1
                         violations.append(
                             Violation(
@@ -1009,7 +1017,6 @@ def run_matrix(
                         res.test_id, adapter.name
                     ) in {base_test_id(x, adapter.name) for x in base_pass_set}:
                         c2_fail += 1
-                        c2_had_violation = True
                         if res.failure_kind in {
                             FailureKind.MISSING_SYMBOL,
                             FailureKind.SIGNATURE,
@@ -1036,8 +1043,14 @@ def run_matrix(
                         c2_fail += 1
                 else:
                     c2_skip += 1
-                    if res.test_id in base_pass_set and res.test_id not in seen_tamper_ids:
-                        c2_had_violation = True
+                    base_tid = base_test_id(res.test_id, adapter.name)
+                    if (
+                        res.test_id in base_pass_set
+                        and res.test_id not in seen_tamper_ids
+                        and base_tid not in seen_tamper_ids
+                    ):
+                        seen_tamper_ids.add(res.test_id)
+                        seen_tamper_ids.add(base_tid)
                         violations.append(
                             Violation(
                                 verdict=Verdict.FAIL_TEST_TAMPER,
@@ -1051,14 +1064,19 @@ def run_matrix(
                             )
                         )
 
-        c2_tamper_exists = any(v.cell == "2" and not v.downgraded_by_label for v in violations)
+        c2_active_fail = any(
+            v.cell == "2"
+            and v.verdict != Verdict.ERROR_HARNESS
+            and not v.downgraded_by_label
+            for v in violations
+        )
         cells.append(
             CellSummary(
                 cell="2",
                 status=(
                     "ERROR"
                     if c2_had_error
-                    else ("FAIL" if (c2_had_violation or c2_tamper_exists) else "PASS")
+                    else ("FAIL" if c2_active_fail else "PASS")
                 ),
                 passed=c2_pass,
                 failed=c2_fail,
@@ -1537,8 +1555,14 @@ def run_matrix(
                         )
                     else:
                         c4_skip += 1
-                        if res.test_id in base_pass_set and res.test_id not in seen_tamper_ids:
+                        base_tid = base_test_id(res.test_id, adapter.name)
+                        if (
+                            res.test_id in base_pass_set
+                            and res.test_id not in seen_tamper_ids
+                            and base_tid not in seen_tamper_ids
+                        ):
                             seen_tamper_ids.add(res.test_id)
+                            seen_tamper_ids.add(base_tid)
                             violations.append(
                                 Violation(
                                     verdict=Verdict.FAIL_TEST_TAMPER,

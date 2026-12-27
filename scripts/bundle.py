@@ -265,18 +265,28 @@ def build_bundled_python() -> str:
                         raise BundleError(
                             f"Bare relative import 'from . import ...' forbidden in {rel_path}"
                         )
+                    for alias in stmt.names:
+                        if alias.asname is not None:
+                            raise BundleError(
+                                f"Aliased intra-package import 'from {'.' * stmt.level}{stmt.module} "
+                                f"import {alias.name} as {alias.asname}' forbidden in {rel_path}"
+                            )
                     excised_lines.update(range(stmt.lineno, end_ln + 1))
                     continue
 
                 mod = stmt.module or ""
                 if mod == "truegreen" or mod.startswith("truegreen."):
-                    if mod == "truegreen":
-                        for alias in stmt.names:
-                            if alias.name in _SUBMODULE_NAMES:
-                                raise BundleError(
-                                    f"Qualified submodule import 'from truegreen import {alias.name}' "
-                                    f"forbidden in {rel_path}"
-                                )
+                    for alias in stmt.names:
+                        if mod == "truegreen" and alias.name in _SUBMODULE_NAMES:
+                            raise BundleError(
+                                f"Qualified submodule import 'from truegreen import {alias.name}' "
+                                f"forbidden in {rel_path}"
+                            )
+                        if alias.asname is not None:
+                            raise BundleError(
+                                f"Aliased intra-package import 'from {mod} "
+                                f"import {alias.name} as {alias.asname}' forbidden in {rel_path}"
+                            )
                     excised_lines.update(range(stmt.lineno, end_ln + 1))
                     continue
 

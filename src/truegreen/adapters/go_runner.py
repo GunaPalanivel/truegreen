@@ -48,12 +48,12 @@ def _go_child_env(env: Mapping[str, str], tmp_root: Path) -> dict[str, str]:
     return child_env
 
 
-def _go_find_executable(env: Mapping[str, str]) -> Optional[str]:
-    path_val = env.get("PATH", "")
-    if path_val:
-        found = shutil.which("go", path=path_val)
-        if found:
-            return found
+def _go_find_executable(env: Mapping[str, str] | None) -> Optional[str]:
+    if env is not None and "PATH" in env:
+        path_val = env["PATH"]
+        if not path_val:
+            return None
+        return shutil.which("go", path=path_val)
     return shutil.which("go")
 
 
@@ -233,7 +233,7 @@ def _go_parse_json_events(
         chunks: list[str] = []
         if fb_pkg and fb_pkg in build_outputs:
             chunks.extend(build_outputs[fb_pkg])
-        if pkg in build_outputs:
+        if pkg in build_outputs and pkg != fb_pkg:
             chunks.extend(build_outputs[pkg])
         if pkg in pkg_outputs:
             chunks.extend(pkg_outputs[pkg])
@@ -289,6 +289,8 @@ class GoTestAdapter:
                 env=child_env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=15,
                 check=False,
             )
@@ -317,6 +319,8 @@ class GoTestAdapter:
                 env=child_env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
             )
@@ -433,6 +437,8 @@ class GoTestAdapter:
                     env=child_env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout,
                     check=False,
                 )

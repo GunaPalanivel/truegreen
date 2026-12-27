@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+import datetime as _dt
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -297,66 +299,260 @@ def export_archive_tree(
                 pass
 
 
+def _git_parse_toml_dotted_segments(raw: str) -> Optional[list[str]]:
+    segments: list[str] = []
+    idx = 0
+    n = len(raw)
+    while idx < n:
+        while idx < n and raw[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        if raw[idx] in ('"', "'"):
+            q = raw[idx]
+            idx += 1
+            buf: list[str] = []
+            closed = False
+            while idx < n:
+                ch = raw[idx]
+                if q == '"' and ch == "\\" and idx + 1 < n:
+                    buf.append(raw[idx + 1])
+                    idx += 2
+                    continue
+                if ch == q:
+                    closed = True
+                    idx += 1
+                    break
+                buf.append(ch)
+                idx += 1
+            if not closed:
+                return None
+            segments.append("".join(buf))
+        else:
+            start = idx
+            while idx < n and (raw[idx].isalnum() or raw[idx] in ("_", "-")):
+                idx += 1
+            if idx == start:
+                return None
+            segments.append(raw[start:idx])
+        while idx < n and raw[idx].isspace():
+            idx += 1
+        if idx < n:
+            if raw[idx] != ".":
+                return None
+            idx += 1
+            if idx >= n:
+                return None
+    return segments or None
+
+
+def _git_parse_toml_header(line: str) -> Optional[list[str]]:
+    stripped = line.lstrip()
+    if not stripped.startswith("["):
+        return None
+    double = stripped.startswith("[[")
+    idx = 2 if double else 1
+    n = len(stripped)
+    in_q: Optional[str] = None
+    close_pos = -1
+    while idx < n:
+        ch = stripped[idx]
+        if in_q is not None:
+            if in_q == '"' and ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == in_q:
+                in_q = None
+            idx += 1
+        else:
+            if ch in ('"', "'"):
+                in_q = ch
+                idx += 1
+            elif ch == "]":
+                if double:
+                    if idx + 1 < n and stripped[idx + 1] == "]":
+                        close_pos = idx
+                        idx += 2
+                        break
+                    return None
+                close_pos = idx
+                idx += 1
+                break
+            else:
+                idx += 1
+    if close_pos < 0:
+        return None
+    tail = stripped[idx:].strip()
+    if tail and not tail.startswith("#"):
+        return None
+    inner = stripped[2 if double else 1 : close_pos].strip()
+    return _git_parse_toml_dotted_segments(inner)
+
+
+def _git_parse_toml_lhs_key(line: str) -> Optional[list[str]]:
+    stripped = line.lstrip()
+    if not stripped or stripped.startswith(("#", "[")):
+        return None
+    idx = 0
+    n = len(stripped)
+    in_q: Optional[str] = None
+    eq_pos = -1
+    while idx < n:
+        ch = stripped[idx]
+        if in_q is not None:
+            if in_q == '"' and ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == in_q:
+                in_q = None
+            idx += 1
+        else:
+            if ch == "#":
+                return None
+            if ch in ('"', "'"):
+                in_q = ch
+                idx += 1
+            elif ch == "=":
+                eq_pos = idx
+                break
+            else:
+                idx += 1
+    if eq_pos <= 0:
+        return None
+    lhs = stripped[:eq_pos].strip()
+    return _git_parse_toml_dotted_segments(lhs)
+
+
+def _git_scan_toml_line(
+    line: str,
+    multiline_delim: Optional[str],
+) -> tuple[Optional[str], int]:
+    single_delim: Optional[str] = None
+    depth_delta = 0
+    idx = 0
+    n = len(line)
+    while idx < n:
+        if multiline_delim is not None:
+            if line.startswith(multiline_delim, idx):
+                multiline_delim = None
+                idx += 3
+                continue
+            if line[idx] == "\\" and multiline_delim == '"""':
+                idx += 2
+                continue
+            idx += 1
+        elif single_delim is not None:
+            if line[idx] == "\\" and single_delim == '"':
+                idx += 2
+                continue
+            if line[idx] == single_delim:
+                single_delim = None
+            idx += 1
+        else:
+            ch = line[idx]
+            if ch == "#":
+                break
+            if line.startswith('"""', idx):
+                multiline_delim = '"""'
+                idx += 3
+                continue
+            if line.startswith("'''", idx):
+                multiline_delim = "'''"
+                idx += 3
+                continue
+            if ch in ('"', "'"):
+                single_delim = ch
+                idx += 1
+                continue
+            if ch in ("{", "["):
+                depth_delta += 1
+            elif ch in ("}", "]"):
+                depth_delta -= 1
+            idx += 1
+    return multiline_delim, depth_delta
+
+
 def _git_scan_toml_pytest_sections(text: str) -> tuple[str, list[str]]:
     lines = text.splitlines(keepends=True)
     kept_lines: list[str] = []
     pytest_sections: list[str] = []
 
     in_pytest = False
+    current_table: Optional[str] = None
     current_section: list[str] = []
     multiline_delim: Optional[str] = None
+    skip_assignment = False
+    assignment_depth = 0
 
     for line in lines:
-        stripped = line.lstrip()
-        if multiline_delim is None:
-            if _GIT_TOML_PYTEST_HEADER_RE.match(line):
+        if multiline_delim is not None:
+            if in_pytest:
+                current_section.append(line)
+            elif not skip_assignment:
+                kept_lines.append(line)
+            multiline_delim, delta = _git_scan_toml_line(line, multiline_delim)
+            if skip_assignment:
+                assignment_depth += delta
+                if multiline_delim is None and assignment_depth <= 0:
+                    skip_assignment = False
+                    assignment_depth = 0
+            continue
+
+        if skip_assignment:
+            multiline_delim, delta = _git_scan_toml_line(line, None)
+            assignment_depth += delta
+            if multiline_delim is None and assignment_depth <= 0:
+                skip_assignment = False
+                assignment_depth = 0
+            continue
+
+        header_segs = _git_parse_toml_header(line)
+        if header_segs is not None:
+            if len(header_segs) >= 2 and header_segs[0] == "tool" and header_segs[1] == "pytest":
                 if in_pytest and current_section:
                     pytest_sections.append("".join(current_section))
                 in_pytest = True
+                current_table = "tool.pytest"
                 current_section = [line]
-            elif _GIT_TOML_ANY_HEADER_RE.match(line):
+            else:
                 if in_pytest and current_section:
                     pytest_sections.append("".join(current_section))
                     current_section = []
                 in_pytest = False
+                current_table = "tool" if header_segs == ["tool"] else "other"
                 kept_lines.append(line)
-            else:
-                if in_pytest:
-                    current_section.append(line)
-                else:
-                    kept_lines.append(line)
-        else:
-            if in_pytest:
-                current_section.append(line)
-            else:
-                kept_lines.append(line)
+            multiline_delim, _ = _git_scan_toml_line(line, None)
+            continue
 
-        # Track multiline string delimiters (""" or ''') outside comments
-        scan = stripped
-        idx = 0
-        while idx < len(scan):
-            if multiline_delim is not None:
-                if scan.startswith(multiline_delim, idx):
-                    multiline_delim = None
-                    idx += 3
-                    continue
-                if scan[idx] == "\\" and multiline_delim == '"""':
-                    idx += 2
-                    continue
-                idx += 1
-            else:
-                ch = scan[idx]
-                if ch == "#":
-                    break
-                if scan.startswith('"""', idx):
-                    multiline_delim = '"""'
-                    idx += 3
-                    continue
-                if scan.startswith("'''", idx):
-                    multiline_delim = "'''"
-                    idx += 3
-                    continue
-                idx += 1
+        if in_pytest:
+            current_section.append(line)
+            multiline_delim, _ = _git_scan_toml_line(line, None)
+            continue
+
+        key_segs = _git_parse_toml_lhs_key(line)
+        is_pytest_assign = False
+        if key_segs is not None:
+            if (
+                current_table is None
+                and len(key_segs) >= 2
+                and key_segs[0] == "tool"
+                and key_segs[1] == "pytest"
+            ):
+                is_pytest_assign = True
+            elif (
+                current_table == "tool"
+                and len(key_segs) >= 1
+                and key_segs[0] == "pytest"
+            ):
+                is_pytest_assign = True
+
+        multiline_delim, delta = _git_scan_toml_line(line, None)
+        if is_pytest_assign:
+            if multiline_delim is not None or delta > 0:
+                skip_assignment = True
+                assignment_depth = max(0, delta)
+        else:
+            kept_lines.append(line)
 
     if in_pytest and current_section:
         pytest_sections.append("".join(current_section))
@@ -364,37 +560,122 @@ def _git_scan_toml_pytest_sections(text: str) -> tuple[str, list[str]]:
     return "".join(kept_lines), pytest_sections
 
 
+def _git_toml_quote_key(key: str) -> str:
+    if key and re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return key
+    return json.dumps(key)
+
+
+def _git_toml_format_value(val: object) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if math.isnan(val):
+            return "nan"
+        if math.isinf(val):
+            return "inf" if val > 0 else "-inf"
+        return repr(val)
+    if isinstance(val, str):
+        return json.dumps(val)
+    if isinstance(val, (_dt.datetime, _dt.date, _dt.time)):
+        return val.isoformat()
+    if isinstance(val, list):
+        return "[" + ", ".join(_git_toml_format_value(item) for item in val) + "]"
+    if isinstance(val, dict):
+        items = ", ".join(
+            f"{_git_toml_quote_key(str(k))} = {_git_toml_format_value(v)}"
+            for k, v in val.items()
+        )
+        return "{" + items + "}"
+    return json.dumps(str(val))
+
+
+def _git_serialize_toml_table(prefix: str, mapping: dict[str, object]) -> str:
+    scalars = [(k, v) for k, v in mapping.items() if not isinstance(v, dict)]
+    subtables = [(k, v) for k, v in mapping.items() if isinstance(v, dict)]
+    chunks: list[str] = []
+    if scalars or not subtables:
+        lines = [f"[{prefix}]"]
+        for k, v in scalars:
+            lines.append(f"{_git_toml_quote_key(k)} = {_git_toml_format_value(v)}")
+        chunks.append("\n".join(lines))
+    for k, v in subtables:
+        chunks.append(
+            _git_serialize_toml_table(f"{prefix}.{_git_toml_quote_key(k)}", v)
+        )
+    return "\n\n".join(c for c in chunks if c)
+
+
 def _git_restore_pyproject_pytest(wt_base: Path, wt_c2: Path) -> None:
     base_pp = wt_base / "pyproject.toml"
     c2_pp = wt_c2 / "pyproject.toml"
 
+    base_pytest_obj: object = None
     base_sections: list[str] = []
     if base_pp.is_file():
-        base_text = base_pp.read_text(encoding="utf-8")
         try:
+            base_text = base_pp.read_text(encoding="utf-8")
             base_data = tomllib.loads(base_text)
-        except tomllib.TOMLDecodeError:
+        except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError):
             base_data = {}
         if isinstance(base_data.get("tool"), dict) and "pytest" in base_data["tool"]:
+            base_pytest_obj = base_data["tool"]["pytest"]
             _, base_sections = _git_scan_toml_pytest_sections(base_text)
 
-    if not c2_pp.is_file():
+    base_pytest_blocks: list[str] = []
+    if base_pytest_obj is not None:
+        use_raw = False
         if base_sections:
-            combined = "\n".join(sec.strip("\n") for sec in base_sections) + "\n"
-            tomllib.loads(combined)
+            raw_joined = "\n".join(sec.strip("\n") for sec in base_sections) + "\n"
+            try:
+                parsed_raw = tomllib.loads(raw_joined)
+                if (
+                    isinstance(parsed_raw.get("tool"), dict)
+                    and parsed_raw["tool"].get("pytest") == base_pytest_obj
+                ):
+                    use_raw = True
+            except tomllib.TOMLDecodeError:
+                use_raw = False
+        if use_raw:
+            base_pytest_blocks = [sec.strip("\n") for sec in base_sections]
+        elif isinstance(base_pytest_obj, dict):
+            serialized = _git_serialize_toml_table("tool.pytest", base_pytest_obj)
+            if serialized:
+                base_pytest_blocks = [serialized]
+        else:
+            base_pytest_blocks = [
+                f"[tool]\npytest = {_git_toml_format_value(base_pytest_obj)}"
+            ]
+
+    if not c2_pp.is_file():
+        if base_pytest_blocks:
+            combined = "\n\n".join(base_pytest_blocks) + "\n"
+            try:
+                tomllib.loads(combined)
+            except tomllib.TOMLDecodeError:
+                return
             c2_pp.write_text(combined, encoding="utf-8", newline="\n")
         return
 
-    c2_text = c2_pp.read_text(encoding="utf-8")
+    try:
+        c2_text = c2_pp.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return
+
     stripped_c2, _ = _git_scan_toml_pytest_sections(c2_text)
-    if base_sections:
+    if base_pytest_blocks:
         parts = [stripped_c2.rstrip("\n")] if stripped_c2.strip() else []
-        parts.extend(sec.strip("\n") for sec in base_sections)
+        parts.extend(base_pytest_blocks)
         new_text = "\n\n".join(parts) + "\n"
     else:
         new_text = stripped_c2.rstrip("\n") + ("\n" if stripped_c2.strip() else "")
 
-    tomllib.loads(new_text)
+    try:
+        tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError:
+        return
     c2_pp.write_text(new_text, encoding="utf-8", newline="\n")
 
 
@@ -856,7 +1137,9 @@ def extract_modified_test_targets(
     return targets
 
 
-def _git_path_matches_module(rel_path: str, mod_parts: list[str]) -> bool:
+def _git_path_matches_module(
+    rel_path: str, mod_parts: list[str], raw_symbol: str = ""
+) -> bool:
     if not mod_parts:
         return False
     p = PurePosixPath(rel_path)
@@ -874,6 +1157,10 @@ def _git_path_matches_module(rel_path: str, mod_parts: list[str]) -> bool:
         pkg_dir = "/".join(p.parts[:-1])
         if pkg_dir == mod_slash or pkg_dir.endswith("/" + mod_slash):
             return True
+        if "/" in raw_symbol:
+            slash_sym = raw_symbol.strip("/")
+            if slash_sym == pkg_dir or slash_sym.endswith("/" + pkg_dir):
+                return True
     return False
 
 
@@ -907,7 +1194,7 @@ def match_new_api_declaration(
     clean_sym = symbol.strip()
     if not clean_sym:
         return False
-    parts = [part for part in clean_sym.split(".") if part]
+    parts = [part for part in re.split(r"[./]+", clean_sym) if part]
     if not parts:
         return False
     leaf = parts[-1]
@@ -918,12 +1205,16 @@ def match_new_api_declaration(
             continue
         rel = _git_norm_posix(cf.path)
 
-        # 1. Newly added file/package matching full symbol (e.g. promo, src.promo, pkg.promo)
-        if cf.status == "A" and _git_path_matches_module(rel, parts):
+        # 1. Newly added or renamed file/package matching full symbol (e.g. promo, src.promo, example.com/cart/promo)
+        if cf.status in {"A", "R"} and _git_path_matches_module(
+            rel, parts, raw_symbol=clean_sym
+        ):
             return True
 
-        # 2. If dotted symbol like promo.apply_promo, require module path match when mod_parts exist
-        if mod_parts and not _git_path_matches_module(rel, mod_parts):
+        # 2. If dotted/slashed symbol like promo.apply_promo, require module path match when mod_parts exist
+        if mod_parts and not _git_path_matches_module(
+            rel, mod_parts, raw_symbol=clean_sym
+        ):
             continue
 
         _, added_lines = _git_diff_hunk_lines(

@@ -30,6 +30,23 @@ def _cmd_tmp_root(env: Mapping[str, str]) -> Path:
     return Path(tempfile.gettempdir())
 
 
+def _cmd_resolve_executable(
+    exe: str, wt_dir: Path, env: Mapping[str, str] | None
+) -> Optional[str]:
+    if not exe:
+        return None
+    wt_candidate = wt_dir / exe
+    if wt_candidate.is_file():
+        return str(wt_candidate)
+    if "/" in exe or "\\" in exe or Path(exe).is_absolute():
+        return exe if Path(exe).is_file() else None
+    eff_env = os.environ if env is None else env
+    if "PATH" in eff_env:
+        path_val = eff_env["PATH"]
+        return shutil.which(exe, path=path_val) if path_val else None
+    return shutil.which(exe)
+
+
 class GenericCmdAdapter:
     name = "cmd"
     wolfi_package = "bash"
@@ -58,11 +75,7 @@ class GenericCmdAdapter:
             return False, "empty CHECKMATE_TEST_CMD"
 
         exe = argv[0]
-        eff_env = os.environ if env is None else env
-        if (wt_dir / exe).is_file() or Path(exe).is_file():
-            return True, None
-        path_val = eff_env.get("PATH", "")
-        if shutil.which(exe, path=path_val) or shutil.which(exe):
+        if _cmd_resolve_executable(exe, wt_dir, env) is not None:
             return True, None
         return False, exe
 
@@ -122,17 +135,31 @@ class GenericCmdAdapter:
                 )
             ]
 
+        resolved = _cmd_resolve_executable(argv[0], wt_dir, env)
+        if not resolved:
+            return [
+                TestResult(
+                    test_id="<cmd>",
+                    scope="module",
+                    status="error",
+                    failure_kind=FailureKind.INFRA,
+                    message=f"test command executable not found: {argv[0]}",
+                )
+            ]
+
         tmp_root = _cmd_tmp_root(env)
         child_env = _base_child_env(env, tmp_root)
 
         try:
             proc = subprocess.run(
-                argv,
+                [resolved, *argv[1:]],
                 shell=False,
                 cwd=wt_dir,
                 env=child_env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
             )
