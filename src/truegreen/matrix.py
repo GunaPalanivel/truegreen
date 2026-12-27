@@ -794,7 +794,7 @@ def run_matrix(
                     title="Pre-existing BASE failures excluded",
                     message=(
                         f"{len(baseline_fail_ids)} test(s) already failed on BASE "
-                        "and will not block Cell 2."
+                        "and will not block Cell 2 or Cell 4."
                     ),
                 )
             )
@@ -1499,6 +1499,7 @@ def run_matrix(
             for adapter in available_adapters:
                 c4_results = adapter.run(wt_head, dep_plan.head_env, c4_timeout)
                 base_pass_set = adapter_base_pass[adapter.name]
+                base_fail_set = adapter_base_fail[adapter.name]
                 for res in c4_results:
                     if res.failure_kind == FailureKind.INFRA:
                         c4_error = True
@@ -1518,6 +1519,8 @@ def run_matrix(
                     elif res.status == "passed":
                         c4_pass += 1
                     elif res.status in {"failed", "error"}:
+                        if res.scope == "test" and res.test_id in base_fail_set:
+                            continue
                         c4_fail += 1
                         c4_head_fail = True
                         violations.append(
