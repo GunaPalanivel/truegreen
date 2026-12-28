@@ -109,7 +109,8 @@ class RunResult:
 def _extract_yaml_script_and_vars(yaml_text: str) -> tuple[str, dict[str, str]]:
     lines = yaml_text.splitlines()
     vars_map: dict[str, str] = {}
-    script_lines: list[str] = []
+    scripts: list[list[str]] = []
+    cur_script: list[str] = []
 
     in_vars = False
     vars_indent = -1
@@ -122,8 +123,10 @@ def _extract_yaml_script_and_vars(yaml_text: str) -> tuple[str, dict[str, str]]:
 
         if in_script:
             if not stripped or indent > script_indent:
-                script_lines.append(raw)
+                cur_script.append(raw)
                 continue
+            scripts.append(cur_script)
+            cur_script = []
             in_script = False
 
         if not stripped or stripped.startswith("#"):
@@ -150,25 +153,28 @@ def _extract_yaml_script_and_vars(yaml_text: str) -> tuple[str, dict[str, str]]:
             in_script = True
             script_indent = indent
 
-    script_text = textwrap.dedent("\n".join(script_lines)).strip("\n") + "\n"
+    if in_script and cur_script:
+        scripts.append(cur_script)
+
+    script_text = "\n".join(textwrap.dedent("\n".join(block)).strip("\n") for block in scripts) + "\n"
     return script_text, vars_map
 
 
 def _extract_heredoc_payload(script_text: str) -> str:
     lines = script_text.splitlines()
-    start_idx = None
-    end_idx = None
-    for idx, line in enumerate(lines):
-        if line.strip() == "\"$PY\" - <<'CHECKMATE_EOF'":
-            start_idx = idx + 1
-            break
-    assert start_idx is not None, "Missing \"$PY\" - <<'CHECKMATE_EOF' in YAML script"
-    for idx in range(len(lines) - 1, start_idx - 1, -1):
-        if lines[idx] == "CHECKMATE_EOF":
-            end_idx = idx
-            break
-    assert end_idx is not None, "Missing closing CHECKMATE_EOF in YAML script"
-    return "\n".join(lines[start_idx:end_idx]) + "\n"
+    chunks: list[str] = []
+    idx = 0
+    while idx < len(lines):
+        if "cat <<'CHECKMATE_EOF'" in lines[idx] or lines[idx].strip() == "\"$PY\" - <<'CHECKMATE_EOF'":
+            idx += 1
+            start_idx = idx
+            while idx < len(lines) and lines[idx] != "CHECKMATE_EOF":
+                idx += 1
+            assert idx < len(lines), "Missing closing CHECKMATE_EOF in YAML script"
+            chunks.append("\n".join(lines[start_idx:idx]) + "\n")
+        idx += 1
+    assert chunks, "Missing CHECKMATE_EOF heredoc in YAML script"
+    return "".join(chunks)
 
 
 @pytest.fixture(scope="module")

@@ -40,6 +40,13 @@ TOP_LEVEL_KEY_RE = re.compile(
 
 
 @dataclass(frozen=True)
+class ParsedCheckStep:
+    name: str
+    shell: str
+    script_text: str
+
+
+@dataclass(frozen=True)
 class ParsedCheckYaml:
     top_level_keys: list[str]
     version_raw: str
@@ -47,6 +54,7 @@ class ParsedCheckYaml:
     packages: list[str]
     maker_checker_keys: dict[str, str]
     vars_map: dict[str, str]
+    steps: list[ParsedCheckStep]
     script_text: str
 
 
@@ -94,6 +102,12 @@ def _parse_check_yaml(yaml_text: str) -> ParsedCheckYaml:
     mc_indent = -1
     in_vars = False
     vars_indent = -1
+    in_steps = False
+    steps_indent = -1
+    cur_step_name = ""
+    cur_step_shell = ""
+    raw_steps: list[tuple[str, str, list[str]]] = []
+    cur_step_lines: list[str] = []
 
     for raw_line in lines:
         stripped = raw_line.strip()
@@ -102,8 +116,14 @@ def _parse_check_yaml(yaml_text: str) -> ParsedCheckYaml:
         if in_block_scalar:
             if not stripped or indent > block_scalar_indent:
                 if block_scalar_key == "script":
-                    script_lines.append(raw_line)
+                    if in_steps:
+                        cur_step_lines.append(raw_line)
+                    else:
+                        script_lines.append(raw_line)
                 continue
+            if block_scalar_key == "script" and in_steps:
+                raw_steps.append((cur_step_name, cur_step_shell, cur_step_lines))
+                cur_step_lines = []
             in_block_scalar = False
             block_scalar_key = ""
             block_scalar_indent = -1
@@ -133,9 +153,13 @@ def _parse_check_yaml(yaml_text: str) -> ParsedCheckYaml:
         if in_vars and indent <= vars_indent:
             in_vars = False
 
+        if in_steps and indent <= steps_indent and not stripped.startswith("- "):
+            in_steps = False
+
         if in_maker_checker and indent <= mc_indent:
             in_maker_checker = False
             in_vars = False
+            in_steps = False
 
         if indent == 0:
             top_m = TOP_LEVEL_KEY_RE.match(raw_line)
@@ -153,7 +177,7 @@ def _parse_check_yaml(yaml_text: str) -> ParsedCheckYaml:
         if block_m:
             key = block_m.group("key")
             all_yaml_keys.add(key)
-            if section == "checks" and in_maker_checker and indent > mc_indent:
+            if section == "checks" and in_maker_checker and not in_steps and indent > mc_indent:
                 maker_checker_keys[key] = raw_line
             in_block_scalar = True
             block_scalar_key = key
@@ -199,16 +223,40 @@ def _parse_check_yaml(yaml_text: str) -> ParsedCheckYaml:
                     mc_indent = indent
                     continue
                 if in_maker_checker:
-                    if in_vars and indent > vars_indent:
+                    if in_steps and indent > steps_indent:
+                        if key == "name":
+                            cur_step_name = _unquote(val)
+                        elif key == "shell":
+                            cur_step_shell = _unquote(val)
+                    elif in_vars and indent > vars_indent:
                         vars_map[key] = val
                     elif key == "vars":
                         maker_checker_keys[key] = val
                         in_vars = True
                         vars_indent = indent
+                    elif key == "steps":
+                        maker_checker_keys[key] = val
+                        in_steps = True
+                        steps_indent = indent
                     elif indent > mc_indent:
                         maker_checker_keys[key] = val
 
-    script_text = textwrap.dedent("\n".join(script_lines)).strip("\n")
+    if in_block_scalar and block_scalar_key == "script" and in_steps:
+        raw_steps.append((cur_step_name, cur_step_shell, cur_step_lines))
+
+    steps = [
+        ParsedCheckStep(
+            name=name,
+            shell=shell,
+            script_text=textwrap.dedent("\n".join(slines)).strip("\n") + "\n",
+        )
+        for name, shell, slines in raw_steps
+    ]
+    script_text = (
+        "\n".join(s.script_text.rstrip("\n") for s in steps)
+        if steps
+        else textwrap.dedent("\n".join(script_lines)).strip("\n")
+    )
     return ParsedCheckYaml(
         top_level_keys=top_level_keys,
         version_raw=version_raw,
@@ -216,30 +264,35 @@ def _parse_check_yaml(yaml_text: str) -> ParsedCheckYaml:
         packages=packages,
         maker_checker_keys=maker_checker_keys,
         vars_map=vars_map,
+        steps=steps,
         script_text=script_text,
     )
 
 
-def _extract_python_payload(script_text: str) -> str:
-    lines = script_text.splitlines()
-    start_idx = None
-    end_idx = None
-    for idx, line in enumerate(lines):
-        if line.strip() == "\"$PY\" - <<'CHECKMATE_EOF'":
-            start_idx = idx + 1
-            break
-    assert start_idx is not None, "Missing \"$PY\" - <<'CHECKMATE_EOF' heredoc opener"
-
-    for idx in range(len(lines) - 1, start_idx - 1, -1):
-        if lines[idx] == "CHECKMATE_EOF":
-            end_idx = idx
-            break
-    assert end_idx is not None, "Missing closing CHECKMATE_EOF delimiter"
-    assert end_idx == len(lines) - 1, "Script must end with CHECKMATE_EOF"
-
-    payload_lines = lines[start_idx:end_idx]
-    assert "CHECKMATE_EOF" not in payload_lines, "Payload must not contain CHECKMATE_EOF line"
-    return "\n".join(payload_lines) + "\n"
+def _extract_python_payload_from_steps(steps: list[ParsedCheckStep]) -> str:
+    chunks: list[str] = []
+    for step in steps:
+        if not step.name.startswith("load-"):
+            continue
+        lines = step.script_text.splitlines()
+        start_idx = None
+        end_idx = None
+        for idx, line in enumerate(lines):
+            if "cat <<'CHECKMATE_EOF'" in line:
+                start_idx = idx + 1
+                break
+        assert start_idx is not None, f"Missing heredoc opener in step {step.name}"
+        for idx in range(len(lines) - 1, start_idx - 1, -1):
+            if lines[idx] == "CHECKMATE_EOF":
+                end_idx = idx
+                break
+        assert end_idx is not None, f"Missing closing CHECKMATE_EOF in step {step.name}"
+        assert end_idx == len(lines) - 1, f"Step {step.name} must end with CHECKMATE_EOF"
+        payload_lines = lines[start_idx:end_idx]
+        assert "CHECKMATE_EOF" not in payload_lines, f"Payload contains CHECKMATE_EOF in {step.name}"
+        chunks.append("\n".join(payload_lines) + "\n")
+    assert chunks, "Expected at least one load-* step"
+    return "".join(chunks)
 
 
 def _has_main_guard(tree: ast.Module) -> bool:
@@ -345,7 +398,6 @@ def test_check_yaml_hygiene_and_schema(yaml_path: Path) -> None:
         assert pkg in parsed.packages, f"Missing package {pkg!r} in {yaml_path}: {parsed.packages}"
 
     assert "maker-checker" in parsed.all_yaml_keys
-    assert _unquote(parsed.maker_checker_keys.get("shell", "")) == "bash"
     assert _unquote(parsed.maker_checker_keys.get("timeout", "")) == "10m"
 
     assert _unquote(parsed.vars_map.get("TMPDIR", "")) == "/var/tmp"
@@ -354,12 +406,19 @@ def test_check_yaml_hygiene_and_schema(yaml_path: Path) -> None:
     assert parsed.vars_map.get("CHECKMATE_RUN_HEAD_TESTS") in ('"true"', "'true'")
     assert parsed.vars_map.get("CHECKMATE_ALLOW_SPEC_LABEL") in ('"spec-change"', "'spec-change'")
 
-    assert "script" in parsed.maker_checker_keys
-    prelude = parsed.script_text.split("\"$PY\" - <<'CHECKMATE_EOF'", 1)[0]
-    assert "set -o pipefail" in prelude
-    assert "PY=$(command -v python3.13 || command -v python3)" in prelude
+    assert len(parsed.steps) >= 2
+    for step in parsed.steps:
+        assert step.shell == "bash", f"Step {step.name} must use shell: bash"
+        assert len(step.script_text.encode("utf-8")) <= 65_536, (
+            f"Step {step.name} exceeds 64 KiB safety limit below Linux MAX_ARG_STRLEN"
+        )
 
-    payload = _extract_python_payload(parsed.script_text)
+    run_step = parsed.steps[-1]
+    assert run_step.name == "run"
+    assert "set -o pipefail" in run_step.script_text
+    assert "PY=$(command -v python3.13 || command -v python3)" in run_step.script_text
+
+    payload = _extract_python_payload_from_steps(parsed.steps)
     tree = ast.parse(payload, filename=str(yaml_path))
     assert _has_main_guard(tree), f"Missing `if __name__ == '__main__':` in {yaml_path} payload"
 
@@ -378,8 +437,8 @@ def test_check_yaml_hygiene_and_schema(yaml_path: Path) -> None:
 
 
 def test_both_yamls_share_identical_bundled_payload() -> None:
-    primary_payload = _extract_python_payload(_parse_check_yaml(PRIMARY_YAML.read_text(encoding="utf-8")).script_text)
-    preset_payload = _extract_python_payload(_parse_check_yaml(PRESET_YAML.read_text(encoding="utf-8")).script_text)
+    primary_payload = _extract_python_payload_from_steps(_parse_check_yaml(PRIMARY_YAML.read_text(encoding="utf-8")).steps)
+    preset_payload = _extract_python_payload_from_steps(_parse_check_yaml(PRESET_YAML.read_text(encoding="utf-8")).steps)
     assert primary_payload == preset_payload
 
 
