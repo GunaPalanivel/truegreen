@@ -85,12 +85,16 @@ Measured offline across a 24-case calibration corpus of self-contained synthetic
 | `gordey4doronin/node-test-mocha-reporter` | `cad8fcc` (JS `node --test`, MIT) | 11 | Semantic sabotage caught (`BEHAVIOR_DRIFT`, exit `1`); legitimate additive test passed (`PASS`, exit `0`) | `13.82s` (sabotage) |
 | `chainguard-demo/learning-labs-agent-workflows` | `4b6ec71` (Python, Apache-2.0) | 35 (`isbn.py` subset) | Unmodified offline without Flask exited `2` (`HARNESS_ERROR`, missing `flask`); pure-stdlib `isbn.py` subset caught sabotage (`TEST_TAMPER` + `BEHAVIOR_DRIFT`, exit `1`) | `4.53s` / `4.55s` |
 
+- **Live Chainguard Checks Best Save PR (unseen repo):** [GunaPalanivel/truegreen-demo#1](https://github.com/GunaPalanivel/truegreen-demo/pull/1) (merged, byte-identical unmodified `.chainguard/ci/truegreen.yaml`):
+  - Deceptive commit `ad1649c`: [check run `161763557455`](https://github.com/GunaPalanivel/truegreen-demo/runs/161763557455) `FAILED (exit 1)` in `2.686s` (`9s` total job) with `BEHAVIOR_DRIFT` annotations on `tests/test_cart.py:35` and `tests/test_cart.py:42`; `load-1`..`load-6` passed (`201ms-233ms`); `chainctl checks egress` reported `nothing recorded`.
+  - Genuine fix commit `fb80758`: [check run `161764222234`](https://github.com/GunaPalanivel/truegreen-demo/runs/161764222234) `PASSED` in `1.039s` (`7s` total job, `PASS`, Cell 3 `0 passed, 1 failed` proving the new test fails on base); `chainctl checks egress` reported `nothing recorded`.
+  - **Platform finding fixed (`MAX_ARG_STRLEN`):** Chainguard Checks executes `script:` via `bash -e -c`, so the earlier single-step `323,863`-byte script passed `chainctl checks validate` offline yet failed silently in `79ms` (`Failed (exit 0)`, run `2185d12b-1d01-43bd-a76e-2637d5dd782c`). `scripts/bundle.py` now splits the plain Python payload into `<= 60 KiB` `load-*` steps (`64 KiB` hard cap enforced in `tests/test_bundle_sync.py`) plus a `174`-byte `run` step.
 - **Local `chainctl` validation (`0.2.434`, `windows/amd64`, `go1.27.5`):**
   - `chainctl checks validate .` -> `workflow truegreen (.chainguard/ci/truegreen.yaml)` / `ok: the document lowers` (exit `0`).
   - `chainctl checks explain .` -> `workflow.v1: 0 environments, 1 checks`, check `maker-checker`, packages `bash, git, python-3.13, py3.13-pytest (unresolved: no lock; admission-locked)`, trigger `presubmit`, timeout `10m0s` (exit `0`).
   - Single-file layout (`presets/single-file/truegreen.yaml` copied to `.chainguard/truegreen.yaml` beside minimal `.chainguard/ci.yaml` with `version: 1`, `environment: {}`, `checks: {}`) -> `workflow truegreen (.chainguard/truegreen.yaml)` / `ok: the document lowers` (exit `0`).
-- **GitHub branch protection:** Active ruleset `protect-main` (id `30705740`) on `refs/heads/main` enforces `deletion` and `non_fast_forward`. Requiring the `Chainguard Checks (presubmit)` status check waits until the first live PR check run reports to GitHub.
-- **Not run:** `cosign` signature verification of `chainctl.exe` (`cosign` absent locally), interactive `chainctl develop init`, live Chainguard cloud microVM / Best Save PR runs (also confirms cloud acceptance of the 357,340-byte `.chainguard/ci/truegreen.yaml`), and `chainctl checks mcp`.
+- **GitHub branch protection:** Active ruleset `protect-main` (id `30705740`) on `refs/heads/main` enforces `deletion` and `non_fast_forward`.
+- **Not run:** `cosign` signature verification of `chainctl.exe` (`cosign` absent locally) and `chainctl checks mcp`.
 
 ## Verification
 
