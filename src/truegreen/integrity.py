@@ -986,6 +986,15 @@ def check_integrity(
                     False,
                 )
             )
+        elif name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}:
+            violations.append(
+                _int_violation(
+                    rel,
+                    "Modified reviewer policy file",
+                    f"PR modified protected reviewer policy {rel}; spec-change label cannot override policy edits",
+                    False,
+                )
+            )
         elif name == "pyproject.toml":
             violations.extend(
                 _int_check_pyproject(base_path, head_path, rel, cf.status, spec_override)

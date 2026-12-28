@@ -94,6 +94,9 @@ class MatrixReport:
     base_rev: str
     head_rev: str
     runners: list[str] = field(default_factory=list)
+    unavailable_runners: list[str] = field(default_factory=list)
+    unsupported_files: list[str] = field(default_factory=list)
+    verdict_reason: str = ""
     cells: list[CellSummary] = field(default_factory=list)
     violations: list[Violation] = field(default_factory=list)
     notices: list[Notice] = field(default_factory=list)

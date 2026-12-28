@@ -146,6 +146,9 @@ checks:
               base_rev: str
               head_rev: str
               runners: list[str] = field(default_factory=list)
+              unavailable_runners: list[str] = field(default_factory=list)
+              unsupported_files: list[str] = field(default_factory=list)
+              verdict_reason: str = ""
               cells: list[CellSummary] = field(default_factory=list)
               violations: list[Violation] = field(default_factory=list)
               notices: list[Notice] = field(default_factory=list)
@@ -363,18 +366,25 @@ checks:
           _PERCENT_NEWLINE_RE = re.compile(r"%0[adAD]")
 
 
-          def sanitize_annotation_text(value: str) -> str:
+          def _strip_annotation_controls(value: str) -> str:
               text = value.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
               text = _PERCENT_NEWLINE_RE.sub(" ", text)
               text = "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
-              text = " ".join(text.split())
+              return " ".join(text.split())
+
+
+          def sanitize_annotation_text(value: str) -> str:
+              text = _strip_annotation_controls(value)
               while "::" in text:
                   text = text.replace("::", ": :")
               return text
 
 
           def sanitize_annotation_prop(value: str) -> str:
-              return sanitize_annotation_text(value).replace(":", "%3A").replace(",", "%2C")
+              # Escape ':' and ',' directly without inserting a space inside '::', so
+              # GitHub decodes 'tests/test_cart.py::test_discount' cleanly while keeping
+              # workflow-command property parsing safe.
+              return _strip_annotation_controls(value).replace(":", "%3A").replace(",", "%2C")
 
 
           def _ordered_annotation_records(
@@ -485,6 +495,9 @@ checks:
                       f"{cell.passed} | {cell.failed} | {cell.skipped} | "
                       f"{_escape_summary_text(cell.detail)} |"
                   )
+              if report.verdict_reason:
+                  header_lines.append("")
+                  header_lines.append(f"**Reason:** {_escape_summary_text(report.verdict_reason)}")
               if report.agent_directive:
                   header_lines.append("")
                   header_lines.append(f"**Directive:** {_escape_summary_text(report.agent_directive)}")
@@ -575,6 +588,9 @@ checks:
                   "base_rev": _truncate_str(report.base_rev, max_str),
                   "head_rev": _truncate_str(report.head_rev, max_str),
                   "runners": [_truncate_str(r, max_str) for r in report.runners],
+                  "unavailable_runners": [_truncate_str(r, max_str) for r in report.unavailable_runners[:max_ids]],
+                  "unsupported_files": [_truncate_str(f, max_str) for f in report.unsupported_files[:max_ids]],
+                  "verdict_reason": _truncate_str(report.verdict_reason, max_str),
                   "cells": [
                       {
                           "cell": c.cell,
@@ -692,6 +708,9 @@ checks:
                   ".golangci.yml",
                   ".golangci.yaml",
                   "go.mod",
+                  "REVIEW.md",
+                  ".coderabbit.yaml",
+                  ".coderabbit.yml",
               }
           )
 
@@ -880,6 +899,14 @@ checks:
               if classify_path(rel) != FileSurface.OTHER:
                   return False
               return p.suffix.lower() in _GIT_UNSUPPORTED_SRC_EXTS
+
+
+          def is_workflow_or_codeowners_path(path: str) -> bool:
+              rel = _git_norm_posix(path)
+              if not rel:
+                  return False
+              lower = rel.lower()
+              return lower.startswith(".github/workflows/") or lower == ".github/codeowners"
 
 
           def is_dep_manifest_path(path: str) -> bool:
@@ -1870,6 +1897,11 @@ checks:
 
               mod_slash = "/".join(mod_parts)
               for cand in candidates:
+          CHECKMATE_EOF
+      - name: load-2
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   if cand == mod_slash or cand.endswith("/" + mod_slash):
                       return True
               # Go package dir match
@@ -1903,11 +1935,6 @@ checks:
               return False
 
 
-          CHECKMATE_EOF
-      - name: load-2
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
           def match_new_api_declaration(
               repo_root: Path,
               base_rev: str,
@@ -3237,6 +3264,15 @@ checks:
                               False,
                           )
                       )
+                  elif name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}:
+                      violations.append(
+                          _int_violation(
+                              rel,
+                              "Modified reviewer policy file",
+                              f"PR modified protected reviewer policy {rel}; spec-change label cannot override policy edits",
+                              False,
+                          )
+                      )
                   elif name == "pyproject.toml":
                       violations.extend(
                           _int_check_pyproject(base_path, head_path, rel, cf.status, spec_override)
@@ -3648,6 +3684,11 @@ checks:
                               leaf in {"assertEqual", "assertIs"}
                               and len(node.args) >= 2
                               and _taut_is_pure_constant(node.args[0])
+          CHECKMATE_EOF
+      - name: load-3
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                               and _taut_is_pure_constant(node.args[1])
                           ):
                               const_count += 1
@@ -3693,11 +3734,6 @@ checks:
                           if node.args and isinstance(node.args[0], ast.Constant) and isinstance(
                               node.args[0].value, str
                           ):
-          CHECKMATE_EOF
-      - name: load-3
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                               hit = _matches_target(node.args[0].value)
                               if hit:
                                   return hit
@@ -5248,6 +5284,11 @@ checks:
                       return any(
                           isinstance(item, str)
                           and bool(re.match(r"^\s*pytest\b", item, re.IGNORECASE))
+          CHECKMATE_EOF
+      - name: load-4
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           for item in val
                       )
                   return False
@@ -5294,11 +5335,6 @@ checks:
               except configparser.Error:
                   return "pytest" in text.lower()
               for sec in cp.sections():
-          CHECKMATE_EOF
-      - name: load-4
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   if sec == "pytest" or sec == "tool:pytest" or sec.startswith("tool:pytest:"):
                       return True
                   for opt in cp.options(sec):
@@ -6969,6 +7005,11 @@ checks:
                   wt_dir: Path,
                   env: Mapping[str, str],
                   timeout: int,
+          CHECKMATE_EOF
+      - name: load-5
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   target_tests: list[str] | None = None,
               ) -> list[TestResult]:
                   if target_tests is not None and len(target_tests) == 0:
@@ -7016,11 +7057,6 @@ checks:
                               scope="module",
                               status="error",
                               failure_kind=FailureKind.INFRA,
-          CHECKMATE_EOF
-      - name: load-5
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                               message=f"test command executable not found: {argv[0]}",
                           )
                       ]
@@ -7778,6 +7814,23 @@ checks:
                       agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
                   )
 
+              notices: list[Notice] = []
+              for cf in changed_files:
+                  for candidate in (cf.path, cf.old_path):
+                      if candidate and is_workflow_or_codeowners_path(candidate):
+                          notices.append(
+                              Notice(
+                                  level="warning",
+                                  title="CI workflow or CODEOWNERS modified",
+                                  message=(
+                                      f"Review trust-boundary change in {candidate}; "
+                                      "workflow and CODEOWNERS edits emit a warning notice only."
+                                  ),
+                                  file=candidate,
+                              )
+                          )
+                          break
+
               has_surface_diff = any(
                   cf.surface in {FileSurface.INTEGRITY, FileSurface.TEST, FileSurface.SRC}
                   for cf in changed_files
@@ -7801,6 +7854,8 @@ checks:
                       exit_code=EXIT_PASS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      notices=notices,
+                      verdict_reason="Confirmed docs/non-code-only diff with valid revisions.",
                       dynamic_skip_checked=cfg.run_head_tests,
                       agent_directive="Docs/other-only diff; skipping Truegreen matrix.",
                   )
@@ -7808,7 +7863,11 @@ checks:
               cg_changed = [
                   cf
                   for cf in changed_files
-                  if cf.surface == FileSurface.INTEGRITY and cf.path.startswith(".chainguard/")
+                  if cf.surface == FileSurface.INTEGRITY
+                  and (
+                      cf.path.startswith(".chainguard/")
+                      or PurePosixPath(cf.path).name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}
+                  )
               ]
 
               if unsupported_src_files and not has_custom_cmd and not cg_changed:
@@ -7832,6 +7891,9 @@ checks:
                       exit_code=EXIT_HARNESS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      unsupported_files=unsupported_src_files,
+                      verdict_reason=f"Unsupported source language(s): {', '.join(exts)}",
+                      notices=notices,
                       violations=[v],
                       dynamic_skip_checked=cfg.run_head_tests,
                       agent_directive=f"Inconclusive: {msg}",
@@ -7842,7 +7904,6 @@ checks:
               work_root.mkdir(parents=True, exist_ok=True)
 
               violations: list[Violation] = []
-              notices: list[Notice] = []
               cells: list[CellSummary] = []
               baseline_pass_ids: list[str] = []
               baseline_fail_ids: list[str] = []
@@ -8065,6 +8126,9 @@ checks:
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
+                          unavailable_runners=[a.name for a, _ in unavailable_info],
+                          unsupported_files=unsupported_src_files,
+                          verdict_reason=msg,
                           notices=notices,
                           violations=[v],
                           dynamic_skip_checked=cfg.run_head_tests,
@@ -8519,6 +8583,11 @@ checks:
                                       if rel_pkg not in go_targets:
                                           go_targets.append(rel_pkg)
                                   else:
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                       for tname in sorted(touched):
                                           go_targets.append(f"{rel_pkg}::{tname}")
                               run_targets = go_targets
@@ -8575,11 +8644,6 @@ checks:
                                           rel_pkg = res.test_id.split("::", 1)[0] or "."
                                           affected_files.extend(
                                               rel
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                               for rel in sorted(adapter_targets)
                                               if (PurePosixPath(rel).parent.as_posix() or ".") == rel_pkg
                                           )
@@ -8936,19 +9000,23 @@ checks:
                   )
 
                   verdict, exit_code = _mat_select_verdict(violations, new_api_ids)
+                  directive = _mat_build_directive(verdict, violations)
                   return MatrixReport(
                       verdict=verdict,
                       exit_code=exit_code,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
                       runners=runner_names,
+                      unavailable_runners=[a.name for a, _ in unavailable_info],
+                      unsupported_files=unsupported_src_files,
+                      verdict_reason=directive,
                       cells=cells,
                       violations=violations,
                       notices=notices,
                       baseline_pass_ids=baseline_pass_ids,
                       baseline_fail_ids=baseline_fail_ids,
                       new_api_ids=new_api_ids,
-                      agent_directive=_mat_build_directive(verdict, violations),
+                      agent_directive=directive,
                       dynamic_skip_checked=cfg.run_head_tests,
                   )
               finally:

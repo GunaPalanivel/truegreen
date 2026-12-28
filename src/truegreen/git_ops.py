@@ -34,6 +34,9 @@ _GIT_INTEGRITY_BASENAMES = frozenset(
         ".golangci.yml",
         ".golangci.yaml",
         "go.mod",
+        "REVIEW.md",
+        ".coderabbit.yaml",
+        ".coderabbit.yml",
     }
 )
 
@@ -222,6 +225,14 @@ def is_unsupported_source_path(path: str) -> bool:
     if classify_path(rel) != FileSurface.OTHER:
         return False
     return p.suffix.lower() in _GIT_UNSUPPORTED_SRC_EXTS
+
+
+def is_workflow_or_codeowners_path(path: str) -> bool:
+    rel = _git_norm_posix(path)
+    if not rel:
+        return False
+    lower = rel.lower()
+    return lower.startswith(".github/workflows/") or lower == ".github/codeowners"
 
 
 def is_dep_manifest_path(path: str) -> bool:

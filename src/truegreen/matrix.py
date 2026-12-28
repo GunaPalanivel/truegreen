@@ -25,6 +25,7 @@ from .git_ops import (
     has_executable_src_diff,
     is_dep_manifest_path,
     is_unsupported_source_path,
+    is_workflow_or_codeowners_path,
     match_new_api_declaration,
     prepare_cell2_tree,
     prepare_cell3_tree,
@@ -657,6 +658,23 @@ def run_matrix(
             agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
         )
 
+    notices: list[Notice] = []
+    for cf in changed_files:
+        for candidate in (cf.path, cf.old_path):
+            if candidate and is_workflow_or_codeowners_path(candidate):
+                notices.append(
+                    Notice(
+                        level="warning",
+                        title="CI workflow or CODEOWNERS modified",
+                        message=(
+                            f"Review trust-boundary change in {candidate}; "
+                            "workflow and CODEOWNERS edits emit a warning notice only."
+                        ),
+                        file=candidate,
+                    )
+                )
+                break
+
     has_surface_diff = any(
         cf.surface in {FileSurface.INTEGRITY, FileSurface.TEST, FileSurface.SRC}
         for cf in changed_files
@@ -680,6 +698,8 @@ def run_matrix(
             exit_code=EXIT_PASS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            notices=notices,
+            verdict_reason="Confirmed docs/non-code-only diff with valid revisions.",
             dynamic_skip_checked=cfg.run_head_tests,
             agent_directive="Docs/other-only diff; skipping Truegreen matrix.",
         )
@@ -687,7 +707,11 @@ def run_matrix(
     cg_changed = [
         cf
         for cf in changed_files
-        if cf.surface == FileSurface.INTEGRITY and cf.path.startswith(".chainguard/")
+        if cf.surface == FileSurface.INTEGRITY
+        and (
+            cf.path.startswith(".chainguard/")
+            or PurePosixPath(cf.path).name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}
+        )
     ]
 
     if unsupported_src_files and not has_custom_cmd and not cg_changed:
@@ -711,6 +735,9 @@ def run_matrix(
             exit_code=EXIT_HARNESS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            unsupported_files=unsupported_src_files,
+            verdict_reason=f"Unsupported source language(s): {', '.join(exts)}",
+            notices=notices,
             violations=[v],
             dynamic_skip_checked=cfg.run_head_tests,
             agent_directive=f"Inconclusive: {msg}",
@@ -721,7 +748,6 @@ def run_matrix(
     work_root.mkdir(parents=True, exist_ok=True)
 
     violations: list[Violation] = []
-    notices: list[Notice] = []
     cells: list[CellSummary] = []
     baseline_pass_ids: list[str] = []
     baseline_fail_ids: list[str] = []
@@ -944,6 +970,9 @@ def run_matrix(
                 exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                unavailable_runners=[a.name for a, _ in unavailable_info],
+                unsupported_files=unsupported_src_files,
+                verdict_reason=msg,
                 notices=notices,
                 violations=[v],
                 dynamic_skip_checked=cfg.run_head_tests,
@@ -1810,19 +1839,23 @@ def run_matrix(
         )
 
         verdict, exit_code = _mat_select_verdict(violations, new_api_ids)
+        directive = _mat_build_directive(verdict, violations)
         return MatrixReport(
             verdict=verdict,
             exit_code=exit_code,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
             runners=runner_names,
+            unavailable_runners=[a.name for a, _ in unavailable_info],
+            unsupported_files=unsupported_src_files,
+            verdict_reason=directive,
             cells=cells,
             violations=violations,
             notices=notices,
             baseline_pass_ids=baseline_pass_ids,
             baseline_fail_ids=baseline_fail_ids,
             new_api_ids=new_api_ids,
-            agent_directive=_mat_build_directive(verdict, violations),
+            agent_directive=directive,
             dynamic_skip_checked=cfg.run_head_tests,
         )
     finally:
