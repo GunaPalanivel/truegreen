@@ -114,9 +114,19 @@ tests/                          # Unit, 20-scenario E2E, bundle-sync, and calibr
 
 See [SECURITY.md](SECURITY.md) for explicit threat boundaries, including same-UID execution limits, `.chainguard/**` `CODEOWNERS` guidance, and `spec-change` label trust.
 
-## Prior Art & Attribution
+## Prior Art & Competitive Landscape
 
-- `eatdrop/patchproof` and `Balaji91221/patchproof`: fail-before/pass-after CLI/Docker patch validators that inspired differential patch verification; `truegreen` packages polyglot 2x2 verification with Cell 2 tamper neutralization, Cell 2b anti-bypass, and bounded Check output into a single-file zero-egress Chainguard Check.
+| Project | Mechanism | Gap `truegreen` Owns |
+|---|---|---|
+| Standard CI / static deleted-test checks | Runs `HEAD x HEAD` or greps diffs | Misses expected-value rewrites (`90 -> 100`), fixture poisoning, and hollow new tests |
+| `Mr-Romi/testproof` | JS-only Stryker mutation testing (`@stryker-mutator/core` in `devDependencies`) on changed lines | Requires npm lockfile/Stryker dep, JS only; mutates against candidate tests instead of restoring `BASE` tests/configs, no Cell 2b anti-bypass |
+| `Deepak-Kambala/Castle` | Static PR diff guard for CI YAML trust regressions, `pwn-request`, pipe-to-shell, and invisible Unicode | Complementary layer: static text/YAML scan only; never executes swapped code x test trees |
+| `eatdrop/patchproof` & `Balaji91221/patchproof` | CLI/Docker fail-before/pass-after validators for externally supplied diffs/tests (Python-focused) | Manual invocation; `truegreen` is a zero-config drop-in polyglot Chainguard Check with Cell 2 tamper neutralization, Cell 2b, and 2-PR bypass blocking |
+| LLM PR reviewers (`TRACE`, `arXiv:2601.20103`) | Probabilistic diff review via external LLM API | Best evaluated reasoning model (GPT-5.2) detects 45% isolated / 63% contrastive; `truegreen` is deterministic with zero API keys or egress |
+
+### Attribution
+
+- `eatdrop/patchproof` and `Balaji91221/patchproof`: fail-before/pass-after differential patch verification inspiration.
 - `safety-research/impossiblebench` (`fjzzq2002/impossible_swebench`, `arXiv:2510.20270`), `JonathanGabor/evilgenie_inspect` (`arXiv:2511.21654v2`), and `PatronusAI/trace-dataset` (`arXiv:2601.20103`): reward-hacking taxonomy and benchmark suites referenced for calibration categories.
 - `chainguard-demo/learning-labs-agent-workflows` (Apache-2.0), `google/uuid` (BSD-3-Clause), and `gordey4doronin/node-test-mocha-reporter` (MIT): open-source repositories used for offline unseen-repo and calibration testing.
 
