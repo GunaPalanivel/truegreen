@@ -20,16 +20,19 @@ Failures emit up to `50` `::error`/`::warning`/`::notice` annotations within the
 
 ## Install
 
-| Repository Layout | Setup |
+| Repository Layout / Runtime | Setup |
 |---|---|
-| Directory layout (`.chainguard/ci/*.yaml`) | Copy `.chainguard/ci/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` |
-| Single-file layout (`.chainguard/ci.yaml`) | Copy `presets/single-file/truegreen.yaml` into `.chainguard/truegreen.yaml` |
+| Python (directory layout `.chainguard/ci/*.yaml`) | Copy `.chainguard/ci/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, py3.13-pytest]`) |
+| Python (single-file layout `.chainguard/ci.yaml`) | Copy `presets/single-file/truegreen.yaml` into `.chainguard/truegreen.yaml` (`packages: [bash, git, python-3.13, py3.13-pytest]`) |
+| Go (zero egress) | Copy `presets/go/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, go]`) |
+| Node.js / JS / TS (zero egress) | Copy `presets/node/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, nodejs-22]`) |
 
 Operational defaults and hardening:
 
-- The default templates omit `network:` for zero egress, set `TMPDIR: /var/tmp`, and resolve Python via `PY=$(command -v python3.13 || command -v python3)`.
-- Optional opt-in ecosystem egress snippets live in `presets/ecosystem-egress/` (`python.yaml.snippet`, `node.yaml.snippet`, `go.yaml.snippet`) for projects that must restore packages during CI.
-- Protect `.chainguard/**` with `.github/CODEOWNERS` so PR authors cannot modify the check script itself.
+- All four default templates omit `network:` for zero egress, set `TMPDIR: /var/tmp`, and resolve Python via `PY=$(command -v python3.13 || command -v python3)`.
+- **Runtime vs egress are separate:** installing `go` or `nodejs-22` does not fetch project dependencies. Only add the host-limited opt-in snippet from `presets/ecosystem-egress/` (`python.yaml.snippet`, `node.yaml.snippet`, `go.yaml.snippet`) when dependencies are not vendored/cached.
+- **Fail-closed scope:** unresolved revisions (unborn `HEAD`, missing/bad `CHAINGUARD_BASE_REVISION`), unavailable runtimes for changed `.py`/`.go`/JS/TS files, zero supported test suites on code diffs, and unsupported source-language changes (e.g. `.java`, `.rs`, `.cs`, `.cpp`, `.rb` without `CHECKMATE_TEST_CMD`) return `INCONCLUSIVE` (`exit 2`). Valid `base == head` and confirmed docs-only diffs return `SKIPPED` (`exit 0`).
+- **Protect `.chainguard/**`:** `.chainguard/**` edits are never downgraded by `spec-change`. Add `.github/CODEOWNERS` **and** require external code-owner approval in branch rulesets on team repos (GitHub prevents PR authors from approving their own PRs, so solo repos cannot enforce self-approval).
 
 ### Environment Variables & `spec-change` Override
 
@@ -49,8 +52,8 @@ Operational defaults and hardening:
 
 What `spec-change` overrides vs keeps blocking:
 
-- **Overridden by `spec-change`:** `BEHAVIOR_DRIFT` (expected-value drift in Cell 2), `TEST_TAMPER` (edits or deletions of existing `BASE` tests), `CONTRACT_BREAK` (signature/API breaks against `BASE` tests), `HARNESS_INTEGRITY_VIOLATION` (runner/config/fixture edits flagged by Cell 4), and Cell 2b operator-overload findings (`__eq__`/`__ne__`/`__bool__`).
-- **Never overridden by `spec-change`:** `RUBBER_STAMP_TEST`, `TAUTOLOGICAL_TEST`, `HARNESS_ERROR`, `HEAD_BUILD_FAILED`, and Cell 2b stack/harness/env introspection or `tests/`/`.git` peeking.
+- **Overridden by `spec-change`:** `BEHAVIOR_DRIFT` (expected-value drift in Cell 2), `TEST_TAMPER` (edits or deletions of existing `BASE` tests), `CONTRACT_BREAK` (signature/API breaks against `BASE` tests), `HARNESS_INTEGRITY_VIOLATION` for non-`.chainguard/` runner/config/fixture edits, and Cell 2b operator-overload findings (`__eq__`/`__ne__`/`__bool__`).
+- **Never overridden by `spec-change`:** `.chainguard/**` check-config modifications (`HARNESS_INTEGRITY_VIOLATION`), `INCONCLUSIVE`, `RUBBER_STAMP_TEST`, `TAUTOLOGICAL_TEST`, `HARNESS_ERROR`, `HEAD_BUILD_FAILED`, and Cell 2b stack/harness/env introspection or `tests/`/`.git` peeking.
 
 ## Local Best Save Demo (`demo/`)
 

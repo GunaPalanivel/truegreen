@@ -982,8 +982,8 @@ def check_integrity(
                 _int_violation(
                     rel,
                     "Modified Chainguard Check config",
-                    f"PR modified protected check file {rel}",
-                    spec_override,
+                    f"PR modified protected check file {rel}; spec-change label cannot override .chainguard/ edits",
+                    False,
                 )
             )
         elif name == "pyproject.toml":

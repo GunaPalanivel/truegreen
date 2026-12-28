@@ -1,5 +1,8 @@
-# Optional egress snippet for JS/TS repos with uncached npm dependencies.
-# Add inside the check definition in .chainguard/ci/truegreen.yaml (or .chainguard/truegreen.yaml).
+# Optional host-limited egress snippet for JS/TS repos with uncached npm packages.
+# Runtime installation is separate: start from presets/node/truegreen.yaml
+# (environment.packages: [bash, git, python-3.13, nodejs-22]), which has zero egress
+# by default. Only add this network block inside maker-checker when your repo
+# must fetch dependencies during CI.
 network:
   egress:
     - registry.npmjs.org

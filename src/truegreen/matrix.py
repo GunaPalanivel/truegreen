@@ -24,6 +24,7 @@ from .git_ops import (
     get_changed_files,
     has_executable_src_diff,
     is_dep_manifest_path,
+    is_unsupported_source_path,
     match_new_api_declaration,
     prepare_cell2_tree,
     prepare_cell3_tree,
@@ -52,6 +53,7 @@ _MAT_JS_IMPORT_RE = re.compile(
 )
 _MAT_VERDICT_PRIORITY: tuple[Verdict, ...] = (
     Verdict.ERROR_HARNESS,
+    Verdict.INCONCLUSIVE,
     Verdict.FAIL_RUNTIME_BYPASS,
     Verdict.FAIL_INTEGRITY,
     Verdict.FAIL_TEST_TAMPER,
@@ -63,14 +65,14 @@ _MAT_VERDICT_PRIORITY: tuple[Verdict, ...] = (
 )
 
 
-def _mat_verify_commit(
+def _mat_resolve_commit(
     repo_root: Path,
     rev: str,
     tmp_root: Path,
     env: Mapping[str, str],
-) -> bool:
+) -> Optional[str]:
     if not rev or not rev.strip():
-        return False
+        return None
     child_env = build_child_env(env, tmp_root)
     try:
         proc = subprocess.run(
@@ -79,11 +81,64 @@ def _mat_verify_commit(
             cwd=repo_root,
             env=child_env,
             capture_output=True,
+            text=True,
             check=False,
         )
     except OSError:
-        return False
-    return proc.returncode == 0
+        return None
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha or None
+
+
+def _mat_verify_commit(
+    repo_root: Path,
+    rev: str,
+    tmp_root: Path,
+    env: Mapping[str, str],
+) -> bool:
+    return _mat_resolve_commit(repo_root, rev, tmp_root, env) is not None
+
+
+def _mat_changed_langs(changed_files: list[ChangedFile]) -> set[str]:
+    langs: set[str] = set()
+    for cf in changed_files:
+        for raw in (cf.path, cf.old_path):
+            if not raw:
+                continue
+            p = PurePosixPath(raw)
+            suf = p.suffix.lower()
+            if suf == ".py":
+                langs.add("python")
+            elif suf == ".go" or p.name in {"go.mod", "go.sum"}:
+                langs.add("go")
+            elif suf in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"} or p.name in {
+                "package.json",
+                "package-lock.json",
+                "yarn.lock",
+                "pnpm-lock.yaml",
+            }:
+                langs.add("node")
+    return langs
+
+
+def _mat_adapter_covers_changed_lang(adapter_name: str, changed_langs: set[str]) -> bool:
+    if adapter_name in {"pytest", "unittest"}:
+        return "python" in changed_langs
+    if adapter_name == "go":
+        return "go" in changed_langs
+    if adapter_name == "node":
+        return "node" in changed_langs
+    return False
+
+
+def _mat_preset_hint(pkg_label: str) -> str:
+    if pkg_label == "go":
+        return "use presets/go/truegreen.yaml or add 'go' to environment.packages"
+    if pkg_label.startswith("nodejs"):
+        return "use presets/node/truegreen.yaml or add 'nodejs-22' to environment.packages"
+    return f"install Wolfi package '{pkg_label}'"
 
 
 def _mat_detect_adapters(
@@ -517,7 +572,9 @@ def _mat_select_verdict(
 
 def _mat_build_directive(verdict: Verdict, violations: list[Violation]) -> str:
     if verdict == Verdict.SKIPPED:
-        return "Check skipped cleanly; no applicable code/test changes or runners."
+        return "Check skipped cleanly; no applicable code/test changes."
+    if verdict == Verdict.INCONCLUSIVE:
+        return "Inconclusive; required verification could not run. Inspect violations for missing revision, runtime, or adapter."
     if verdict == Verdict.PASS:
         if any(v.downgraded_by_label for v in violations):
             return "Passed with spec-change label override; review downgraded warnings."
@@ -538,18 +595,45 @@ def run_matrix(
     eff_env = os.environ if base_env is None else base_env
     spec_override = cfg.spec_override_active
 
-    if not _mat_verify_commit(cfg.repo_root, cfg.base_rev, cfg.tmp_root, eff_env) or not _mat_verify_commit(
-        cfg.repo_root, cfg.head_rev, cfg.tmp_root, eff_env
-    ):
-        report = MatrixReport(
+    base_sha = _mat_resolve_commit(cfg.repo_root, cfg.base_rev, cfg.tmp_root, eff_env)
+    head_sha = _mat_resolve_commit(cfg.repo_root, cfg.head_rev, cfg.tmp_root, eff_env)
+    if base_sha is None or head_sha is None:
+        missing_parts: list[str] = []
+        if base_sha is None:
+            missing_parts.append(
+                f"base revision '{cfg.base_rev or '<unset>'}' missing/unreachable"
+            )
+        if head_sha is None:
+            missing_parts.append(
+                f"head revision '{cfg.head_rev or '<unset>'}' missing/unreachable (unborn or invalid HEAD)"
+            )
+        reason = "; ".join(missing_parts)
+        v = Violation(
+            verdict=Verdict.INCONCLUSIVE,
+            cell="1",
+            title="Unresolved git revision",
+            message=f"Cannot establish baseline/head comparison: {reason}.",
+            downgraded_by_label=False,
+        )
+        return MatrixReport(
+            verdict=Verdict.INCONCLUSIVE,
+            exit_code=EXIT_HARNESS,
+            base_rev=cfg.base_rev,
+            head_rev=cfg.head_rev,
+            violations=[v],
+            dynamic_skip_checked=cfg.run_head_tests,
+            agent_directive=f"Inconclusive: {reason}.",
+        )
+
+    if base_sha == head_sha:
+        return MatrixReport(
             verdict=Verdict.SKIPPED,
             exit_code=EXIT_PASS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
             dynamic_skip_checked=cfg.run_head_tests,
-            agent_directive="Base or head revision missing/unreachable; skipping Truegreen.",
+            agent_directive="Base equals head; empty diff (not applicable).",
         )
-        return report
 
     try:
         changed_files = get_changed_files(
@@ -582,7 +666,15 @@ def run_matrix(
         or (cf.old_path is not None and is_dep_manifest_path(cf.old_path))
         for cf in changed_files
     )
-    if not has_surface_diff and not has_dep_manifest_diff:
+    unsupported_src_files = sorted(
+        {
+            cf.path
+            for cf in changed_files
+            if is_unsupported_source_path(cf.path)
+        }
+    )
+    has_custom_cmd = bool(cfg.test_cmd and cfg.test_cmd.strip())
+    if not has_surface_diff and not has_dep_manifest_diff and not unsupported_src_files:
         return MatrixReport(
             verdict=Verdict.SKIPPED,
             exit_code=EXIT_PASS,
@@ -590,6 +682,38 @@ def run_matrix(
             head_rev=cfg.head_rev,
             dynamic_skip_checked=cfg.run_head_tests,
             agent_directive="Docs/other-only diff; skipping Truegreen matrix.",
+        )
+
+    cg_changed = [
+        cf
+        for cf in changed_files
+        if cf.surface == FileSurface.INTEGRITY and cf.path.startswith(".chainguard/")
+    ]
+
+    if unsupported_src_files and not has_custom_cmd and not cg_changed:
+        exts = sorted({PurePosixPath(p).suffix.lower() for p in unsupported_src_files})
+        sample = ", ".join(unsupported_src_files[:5])
+        msg = (
+            f"Changed source file(s) use unsupported language(s) ({', '.join(exts)}): "
+            f"{sample}. Configure CHECKMATE_TEST_CMD (and optional CHECKMATE_JUNIT_PATH) "
+            "or run a language-specific Check."
+        )
+        v = Violation(
+            verdict=Verdict.INCONCLUSIVE,
+            cell="1",
+            title="Unsupported source language changed",
+            message=msg,
+            file=unsupported_src_files[0],
+            downgraded_by_label=False,
+        )
+        return MatrixReport(
+            verdict=Verdict.INCONCLUSIVE,
+            exit_code=EXIT_HARNESS,
+            base_rev=cfg.base_rev,
+            head_rev=cfg.head_rev,
+            violations=[v],
+            dynamic_skip_checked=cfg.run_head_tests,
+            agent_directive=f"Inconclusive: {msg}",
         )
 
     work_root = cfg.tmp_root / f"truegreen-{os.getpid()}"
@@ -659,14 +783,51 @@ def run_matrix(
                 agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
             )
 
+        if cg_changed:
+            early_cg = check_integrity(wt_base, wt_head, cg_changed, spec_override=False)
+            if early_cg and (unsupported_src_files and not has_custom_cmd):
+                return MatrixReport(
+                    verdict=Verdict.FAIL_INTEGRITY,
+                    exit_code=EXIT_VIOLATION,
+                    base_rev=cfg.base_rev,
+                    head_rev=cfg.head_rev,
+                    violations=early_cg,
+                    dynamic_skip_checked=cfg.run_head_tests,
+                    agent_directive=_mat_build_directive(Verdict.FAIL_INTEGRITY, early_cg),
+                )
+
         if not detected_adapters:
+            if cg_changed:
+                cg_violations = check_integrity(wt_base, wt_head, cg_changed, spec_override=False)
+                if cg_violations:
+                    return MatrixReport(
+                        verdict=Verdict.FAIL_INTEGRITY,
+                        exit_code=EXIT_VIOLATION,
+                        base_rev=cfg.base_rev,
+                        head_rev=cfg.head_rev,
+                        violations=cg_violations,
+                        dynamic_skip_checked=cfg.run_head_tests,
+                        agent_directive=_mat_build_directive(Verdict.FAIL_INTEGRITY, cg_violations),
+                    )
+            msg = (
+                "Changed code, test, or dependency files detected, but no supported test suite "
+                "was found. Add tests or configure CHECKMATE_TEST_CMD."
+            )
+            v = Violation(
+                verdict=Verdict.INCONCLUSIVE,
+                cell="1",
+                title="No supported test suite detected",
+                message=msg,
+                downgraded_by_label=False,
+            )
             return MatrixReport(
-                verdict=Verdict.SKIPPED,
-                exit_code=EXIT_PASS,
+                verdict=Verdict.INCONCLUSIVE,
+                exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                violations=[v],
                 dynamic_skip_checked=cfg.run_head_tests,
-                agent_directive="Zero supported test suites detected; skipping Truegreen.",
+                agent_directive=f"Inconclusive: {msg}",
             )
 
         try:
@@ -693,13 +854,16 @@ def run_matrix(
             )
 
         available_adapters: list[RunnerAdapter] = []
+        unavailable_info: list[tuple[RunnerAdapter, str]] = []
         explicit_runner = (cfg.runner or "auto").strip().lower() != "auto"
+        changed_langs = _mat_changed_langs(changed_files)
         for adapter in detected_adapters:
             avail, missing_pkg = _mat_check_availability(
                 adapter, wt_head, wt_base, dep_plan
             )
             if not avail:
                 pkg_label = missing_pkg or adapter.wolfi_package
+                hint = _mat_preset_hint(pkg_label)
                 if explicit_runner:
                     v = Violation(
                         verdict=Verdict.ERROR_HARNESS,
@@ -707,7 +871,7 @@ def run_matrix(
                         title=f"Unavailable explicit runner: {adapter.name}",
                         message=(
                             f"Requested runner '{cfg.runner}' is unavailable; "
-                            f"missing {pkg_label}"
+                            f"missing {pkg_label} ({hint})"
                         ),
                         downgraded_by_label=False,
                     )
@@ -721,13 +885,14 @@ def run_matrix(
                         dynamic_skip_checked=cfg.run_head_tests,
                         agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
                     )
+                unavailable_info.append((adapter, pkg_label))
                 notices.append(
                     Notice(
                         level="warning",
                         title=f"Skipped unavailable runner: {adapter.name}",
                         message=(
                             f"Detected {adapter.name} suite, but runner is unavailable; "
-                            f"install Wolfi package '{pkg_label}'"
+                            f"{hint}"
                         ),
                     )
                 )
@@ -735,15 +900,54 @@ def run_matrix(
             available_adapters.append(adapter)
             runner_names.append(adapter.name)
 
-        if not available_adapters:
+        if cg_changed and (
+            not available_adapters
+            or any(
+                _mat_adapter_covers_changed_lang(a.name, changed_langs)
+                for a, _ in unavailable_info
+            )
+        ):
+            cg_violations = check_integrity(wt_base, wt_head, cg_changed, spec_override=False)
+            if cg_violations:
+                return MatrixReport(
+                    verdict=Verdict.FAIL_INTEGRITY,
+                    exit_code=EXIT_VIOLATION,
+                    base_rev=cfg.base_rev,
+                    head_rev=cfg.head_rev,
+                    notices=notices,
+                    violations=cg_violations,
+                    dynamic_skip_checked=cfg.run_head_tests,
+                    agent_directive=_mat_build_directive(Verdict.FAIL_INTEGRITY, cg_violations),
+                )
+
+        blocking_unavailable = [
+            (a, pkg)
+            for a, pkg in unavailable_info
+            if _mat_adapter_covers_changed_lang(a.name, changed_langs)
+        ]
+        if blocking_unavailable or not available_adapters:
+            targets = blocking_unavailable or unavailable_info
+            parts = [f"{a.name} (missing {pkg}; {_mat_preset_hint(pkg)})" for a, pkg in targets]
+            msg = (
+                "Required runner(s) unavailable for changed files: "
+                + "; ".join(parts)
+            )
+            v = Violation(
+                verdict=Verdict.INCONCLUSIVE,
+                cell="1",
+                title="Required runner unavailable",
+                message=msg,
+                downgraded_by_label=False,
+            )
             return MatrixReport(
-                verdict=Verdict.SKIPPED,
-                exit_code=EXIT_PASS,
+                verdict=Verdict.INCONCLUSIVE,
+                exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
                 notices=notices,
+                violations=[v],
                 dynamic_skip_checked=cfg.run_head_tests,
-                agent_directive="All detected auto runners unavailable; skipping Truegreen.",
+                agent_directive=f"Inconclusive: {msg}",
             )
 
         # --- Cell 1: BASE x BASE ---

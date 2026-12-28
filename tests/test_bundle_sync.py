@@ -21,11 +21,18 @@ BUNDLE_SCRIPT = REPO_ROOT / "scripts" / "bundle.py"
 CHAINGUARD_DIR = REPO_ROOT / ".chainguard"
 PRIMARY_YAML = CHAINGUARD_DIR / "ci" / "truegreen.yaml"
 PRESET_YAML = REPO_ROOT / "presets" / "single-file" / "truegreen.yaml"
-YAML_PATHS = (PRIMARY_YAML, PRESET_YAML)
+GO_PRESET_YAML = REPO_ROOT / "presets" / "go" / "truegreen.yaml"
+NODE_PRESET_YAML = REPO_ROOT / "presets" / "node" / "truegreen.yaml"
+YAML_PATHS = (PRIMARY_YAML, PRESET_YAML, GO_PRESET_YAML, NODE_PRESET_YAML)
 
 FORBIDDEN_YAML_KEYS = frozenset({"docs", "network", "jobs", "on", "runs-on"})
 ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "environment", "checks"})
-REQUIRED_PACKAGES = ("bash", "git", "python-3.13", "py3.13-pytest")
+EXPECTED_PACKAGES_BY_YAML = {
+    PRIMARY_YAML: ("bash", "git", "python-3.13", "py3.13-pytest"),
+    PRESET_YAML: ("bash", "git", "python-3.13", "py3.13-pytest"),
+    GO_PRESET_YAML: ("bash", "git", "python-3.13", "go"),
+    NODE_PRESET_YAML: ("bash", "git", "python-3.13", "nodejs-22"),
+}
 STDLIB_MODULES = frozenset(sys.stdlib_module_names) | {"__future__"}
 
 BLOCK_SCALAR_KEY_RE = re.compile(
@@ -378,7 +385,11 @@ def test_chainguard_layout_contains_only_ci_truegreen_yaml() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("yaml_path", YAML_PATHS, ids=["chainguard-ci", "preset-single-file"])
+@pytest.mark.parametrize(
+    "yaml_path",
+    YAML_PATHS,
+    ids=["chainguard-ci", "preset-single-file", "preset-go", "preset-node"],
+)
 def test_check_yaml_hygiene_and_schema(yaml_path: Path) -> None:
     assert yaml_path.is_file(), f"Missing {yaml_path}"
     raw_bytes = yaml_path.read_bytes()
@@ -394,7 +405,7 @@ def test_check_yaml_hygiene_and_schema(yaml_path: Path) -> None:
     forbidden_found = parsed.all_yaml_keys & FORBIDDEN_YAML_KEYS
     assert not forbidden_found, f"Forbidden YAML keys in {yaml_path}: {sorted(forbidden_found)}"
 
-    for pkg in REQUIRED_PACKAGES:
+    for pkg in EXPECTED_PACKAGES_BY_YAML[yaml_path]:
         assert pkg in parsed.packages, f"Missing package {pkg!r} in {yaml_path}: {parsed.packages}"
 
     assert "maker-checker" in parsed.all_yaml_keys
@@ -436,10 +447,11 @@ def test_check_yaml_hygiene_and_schema(yaml_path: Path) -> None:
             assert top_mod in STDLIB_MODULES, f"Non-stdlib import in bundle: {node.module}"
 
 
-def test_both_yamls_share_identical_bundled_payload() -> None:
+def test_all_yamls_share_identical_bundled_payload() -> None:
     primary_payload = _extract_python_payload_from_steps(_parse_check_yaml(PRIMARY_YAML.read_text(encoding="utf-8")).steps)
-    preset_payload = _extract_python_payload_from_steps(_parse_check_yaml(PRESET_YAML.read_text(encoding="utf-8")).steps)
-    assert primary_payload == preset_payload
+    for other_yaml in YAML_PATHS[1:]:
+        other_payload = _extract_python_payload_from_steps(_parse_check_yaml(other_yaml.read_text(encoding="utf-8")).steps)
+        assert other_payload == primary_payload, f"Payload drift in {other_yaml}"
 
 
 # ---------------------------------------------------------------------------
@@ -447,8 +459,20 @@ def test_both_yamls_share_identical_bundled_payload() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("with_empty_commit", [False, True], ids=["unborn-head", "same-empty-commit"])
-def test_cli_smoke_empty_git_repo_skips_cleanly(tmp_path: Path, with_empty_commit: bool) -> None:
+@pytest.mark.parametrize(
+    ("with_empty_commit", "expected_exit", "expected_verdict"),
+    [
+        (False, 2, "INCONCLUSIVE"),
+        (True, 0, "SKIPPED"),
+    ],
+    ids=["unborn-head", "same-empty-commit"],
+)
+def test_cli_smoke_empty_git_repo_handles_refs(
+    tmp_path: Path,
+    with_empty_commit: bool,
+    expected_exit: int,
+    expected_verdict: str,
+) -> None:
     repo = tmp_path / "empty_repo"
     repo.mkdir()
     _git(repo, "init")
@@ -480,7 +504,7 @@ def test_cli_smoke_empty_git_repo_skips_cleanly(tmp_path: Path, with_empty_commi
         text=True,
         timeout=60,
     )
-    assert proc.returncode == 0, f"CLI failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    assert proc.returncode == expected_exit, f"CLI failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
 
     assert "::sandbox-summary::" in proc.stdout
     assert "::end-sandbox-summary::" in proc.stdout
@@ -490,5 +514,5 @@ def test_cli_smoke_empty_git_repo_skips_cleanly(tmp_path: Path, with_empty_commi
     assert len(summary_block.encode("utf-8")) <= 51_200
 
     _, report = _parse_report_json(proc.stdout)
-    assert report["verdict"] == "SKIPPED"
-    assert report["exit_code"] == 0
+    assert report["verdict"] == expected_verdict
+    assert report["exit_code"] == expected_exit
