@@ -254,7 +254,7 @@ def resolve_python_executable(env: Mapping[str, str]) -> str:
 
 
 def _base_child_env(env: Mapping[str, str], tmp_root: Path) -> dict[str, str]:
-    extra: dict[str, str] = {}
+    extra: dict[str, str] = {"PYTHONDONTWRITEBYTECODE": "1"}
     keys = ["VIRTUAL_ENV", "PIP_CACHE_DIR", "NPM_CONFIG_CACHE", "PYTHONPATH"]
     if os.name == "nt":
         keys.extend(["APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC"])

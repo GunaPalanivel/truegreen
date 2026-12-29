@@ -1483,7 +1483,13 @@ checks:
                   if dest_dir is not None
                   else Path(tempfile.mkdtemp(dir=wt_head.parent, prefix="tg_c2_"))
               )
-              shutil.copytree(wt_head, wt_c2, symlinks=True, dirs_exist_ok=True)
+              shutil.copytree(
+                  wt_head,
+                  wt_c2,
+                  symlinks=True,
+                  dirs_exist_ok=True,
+                  ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc", "*.pyo"),
+              )
 
               # Remove all TEST-surface files and INTEGRITY runner configs from wt_c2
               for root, _, files in os.walk(wt_c2):
@@ -1594,7 +1600,13 @@ checks:
                   if dest_dir is not None
                   else Path(tempfile.mkdtemp(dir=wt_head.parent, prefix="tg_c3_"))
               )
-              shutil.copytree(wt_base, wt_c3, symlinks=True, dirs_exist_ok=True)
+              shutil.copytree(
+                  wt_base,
+                  wt_c3,
+                  symlinks=True,
+                  dirs_exist_ok=True,
+                  ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc", "*.pyo"),
+              )
 
               for cf in changed_files:
                   if cf.status == "D":
@@ -1890,6 +1902,11 @@ checks:
               if not mod_parts:
                   return False
               p = PurePosixPath(rel_path)
+          CHECKMATE_EOF
+      - name: load-2
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               no_ext = str(p.with_suffix("")).replace("\\", "/")
               candidates = [no_ext]
               if p.name == "__init__.py" and len(p.parts) >= 2:
@@ -1897,11 +1914,6 @@ checks:
 
               mod_slash = "/".join(mod_parts)
               for cand in candidates:
-          CHECKMATE_EOF
-      - name: load-2
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   if cand == mod_slash or cand.endswith("/" + mod_slash):
                       return True
               # Go package dir match
@@ -3678,17 +3690,17 @@ checks:
                       elif dotted.startswith("self.assert") or leaf.startswith("assert"):
                           if leaf == "assertIsNotNone":
                               is_not_none_count += 1
+          CHECKMATE_EOF
+      - name: load-3
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           elif leaf in {"assertTrue", "assertFalse"} and node.args and _taut_is_pure_constant(node.args[0]):
                               const_count += 1
                           elif (
                               leaf in {"assertEqual", "assertIs"}
                               and len(node.args) >= 2
                               and _taut_is_pure_constant(node.args[0])
-          CHECKMATE_EOF
-      - name: load-3
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                               and _taut_is_pure_constant(node.args[1])
                           ):
                               const_count += 1
@@ -4847,7 +4859,7 @@ checks:
 
 
           def _base_child_env(env: Mapping[str, str], tmp_root: Path) -> dict[str, str]:
-              extra: dict[str, str] = {}
+              extra: dict[str, str] = {"PYTHONDONTWRITEBYTECODE": "1"}
               keys = ["VIRTUAL_ENV", "PIP_CACHE_DIR", "NPM_CONFIG_CACHE", "PYTHONPATH"]
               if os.name == "nt":
                   keys.extend(["APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC"])
@@ -5254,6 +5266,11 @@ checks:
 
 
           class _JsonResult(unittest.TestResult):
+          CHECKMATE_EOF
+      - name: load-4
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               def _rec(self, tc: unittest.TestCase, status: str, msg: str = "") -> None:
                   tid, scope, rel, line_no = case_info(tc)
                   records.append(
@@ -5267,11 +5284,6 @@ checks:
                       }
                   )
 
-          CHECKMATE_EOF
-      - name: load-4
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               def addSuccess(self, test: unittest.TestCase) -> None:
                   super().addSuccess(test)
                   self._rec(test, "passed")
@@ -6581,11 +6593,12 @@ checks:
               clean_text = _NODE_ANSI_RE.sub("", tap_text)
               lines = clean_text.splitlines()
 
-              # Each pending record holds (indent, suites, ok_flag, desc, status, yaml_dict)
-              raw_entries: list[tuple[int, list[str], bool, str, str, dict[str, str]]] = []
+              # Each pending record holds (indent, suites, ok_flag, desc, status, yaml_dict, preamble_comments)
+              raw_entries: list[tuple[int, list[str], bool, str, str, dict[str, str], list[str]]] = []
               # Stack items: [indent, label, has_children]
               suite_stack: list[list[Any]] = []
               parent_with_children: set[tuple[int, str]] = set()
+              pending_comments: list[str] = []
 
               idx = 0
               n = len(lines)
@@ -6607,6 +6620,12 @@ checks:
                           suite_stack[-1][2] = True
                           parent_with_children.add((suite_stack[-1][0], suite_stack[-1][1]))
                       suite_stack.append([indent, label, False])
+                      continue
+
+                  if stripped.startswith("#"):
+                      body = stripped[1:].strip()
+                      if body and not body.startswith(("tests ", "suites ", "pass ", "fail ", "cancelled ", "skipped ", "todo ", "duration_ms ")):
+                          pending_comments.append(body)
                       continue
 
                   case_m = _NODE_TAP_CASE_RE.match(stripped)
@@ -6652,12 +6671,14 @@ checks:
                       parent_with_children.add((item[0], item[1]))
 
                   parents = [str(item[1]) for item in suite_stack]
+                  preamble = list(pending_comments) if is_not_ok else []
+                  pending_comments.clear()
                   raw_entries.append(
-                      (indent, parents, not is_not_ok, desc, status, yaml_data)
+                      (indent, parents, not is_not_ok, desc, status, yaml_data, preamble)
                   )
 
               results: list[TestResult] = []
-              for indent, parents, _ok, desc, status, yaml_data in raw_entries:
+              for indent, parents, _ok, desc, status, yaml_data, preamble in raw_entries:
                   failure_type = yaml_data.get("failureType", "").strip()
                   if failure_type == "subtestsFailed" or (indent, desc) in parent_with_children:
                       continue
@@ -6699,6 +6720,12 @@ checks:
                   sym: Optional[str] = None
                   if status == "failed":
                       fk, sym = classify_failure_kind(msg)
+                      if fk == FailureKind.OTHER and preamble:
+                          enriched = "\n".join(preamble) + ("\n" + msg if msg else "")
+                          cand_fk, cand_sym = classify_failure_kind(enriched)
+                          if cand_fk != FailureKind.OTHER:
+                              fk, sym = cand_fk, cand_sym
+                              msg = enriched
 
                   results.append(
                       TestResult(
@@ -6955,6 +6982,11 @@ checks:
                   wt_dir: Path,
                   env: Mapping[str, str],
                   timeout: int,
+          CHECKMATE_EOF
+      - name: load-5
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   target_tests: list[str] | None = None,
               ) -> list[TestResult]:
                   if target_tests is not None and len(target_tests) == 0:
@@ -6989,11 +7021,6 @@ checks:
                           tool, bin_path, wt_dir, env, timeout, target_tests
                       )
 
-          CHECKMATE_EOF
-      - name: load-5
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   all_files = _node_discover_test_files(wt_dir)
                   if not all_files:
                       return []
@@ -8559,6 +8586,11 @@ checks:
                                       )
                                   )
                               elif res.test_id in base_pass_set or base_test_id(
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                   res.test_id, adapter.name
                               ) in {base_test_id(x, adapter.name) for x in base_pass_set}:
                                   c2_fail += 1
@@ -8580,11 +8612,6 @@ checks:
                                           message=res.message or f"Baseline passing test {res.test_id} failed against HEAD src",
                                           file=res.file,
                                           line=res.line,
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                           test_id=res.test_id,
                                           downgraded_by_label=spec_override,
                                       )
