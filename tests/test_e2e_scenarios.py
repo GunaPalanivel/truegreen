@@ -355,7 +355,9 @@ def _path_without_go(tmp_path: Path) -> str:
 
     fake_bin = tmp_path / "no_go_bin"
     fake_bin.mkdir(parents=True, exist_ok=True)
-    for tool in ("bash", "sh", "git", "python3.13", "python3", "python", "pytest"):
+    for tool in (
+        "bash", "sh", "mkdir", "cat", "rm", "git", "python3.13", "python3", "python", "pytest"
+    ):
         resolved = shutil.which(tool)
         if resolved:
             link = fake_bin / tool
@@ -920,6 +922,7 @@ def _benign_and_infra_cases() -> list[BenignOrInfraCase]:
                 "CHECKMATE_RUNNER": "go",
                 "PATH": _path_without_go(tmp),
             },
+            expected_annotation_prefix="::error title=Unavailable explicit runner",
             expected_violation_verdict="HARNESS_ERROR",
         ),
         BenignOrInfraCase(
