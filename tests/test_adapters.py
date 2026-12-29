@@ -812,6 +812,30 @@ def test_resolve_python_executable_prefers_virtual_env_and_path_order(
     assert Path(resolved_venv).resolve() == venv_py.resolve()
 
 
+def test_pytest_assertion_keeps_quoted_node_diagnostic_out_of_verdict(tmp_path: Path) -> None:
+    wt_dir = _write_tree(
+        tmp_path / "child",
+        {
+            "test_regression.py": (
+                "def test_parser_assertion():\n"
+                "    diagnostic = \"The requested module './ledger.js' does not provide "
+                "an export named 'largestCredit'\"\n"
+                "    assert diagnostic.startswith('unexpected')\n\n"
+                "def test_genuine_missing_symbol():\n"
+                "    return absent_export()\n"
+            ),
+        },
+    )
+    results = PythonPytestAdapter().run(wt_dir, _host_env(tmp_path), timeout=30)
+    by_id = {result.test_id: result for result in results}
+    assertion = by_id["test_regression.py::test_parser_assertion"]
+    assert assertion.failure_kind == FailureKind.ASSERTION
+    assert assertion.missing_symbol is None
+    missing = by_id["test_regression.py::test_genuine_missing_symbol"]
+    assert missing.failure_kind == FailureKind.MISSING_SYMBOL
+    assert missing.missing_symbol == "absent_export"
+
+
 def test_parse_junit_xml_resolves_classname_pytest_collection_error(
     tmp_path: Path,
 ) -> None:
