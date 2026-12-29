@@ -1702,15 +1702,26 @@ def run_matrix(
                 if not discriminating:
                     c3_violation = True
                     first = b_results[0]
+                    any_failed = any(
+                        r.status in {"failed", "error"} for r in b_results
+                    )
+                    if any_failed:
+                        rubber_msg = (
+                            f"New/modified test(s) targeting '{bkey}' failed with an "
+                            f"unclassified error (not a recognized assertion/signature "
+                            f"failure) on BASE (first: {first.test_id})"
+                        )
+                    else:
+                        rubber_msg = (
+                            f"New/modified test(s) targeting '{bkey}' passed unchanged "
+                            f"BASE code without failing any assertion (first: {first.test_id})"
+                        )
                     violations.append(
                         Violation(
                             verdict=Verdict.FAIL_RUBBER_STAMP,
                             cell="3",
                             title=f"Rubber-stamp test in bucket {bkey}",
-                            message=(
-                                f"New/modified test(s) targeting '{bkey}' passed unchanged "
-                                f"BASE code without failing any assertion (first: {first.test_id})"
-                            ),
+                            message=rubber_msg,
                             file=first.file or first.test_id.split("::", 1)[0],
                             line=first.line,
                             test_id=first.test_id,

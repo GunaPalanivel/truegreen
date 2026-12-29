@@ -466,7 +466,11 @@ checks:
 
 
           def _escape_summary_text(value: str) -> str:
-              text = sanitize_annotation_text(value)
+              text = _strip_annotation_controls(value)
+              text = text.replace("::end-sandbox-summary::", ": :end-sandbox-summary: :")
+              text = text.replace("::sandbox-summary::", ": :sandbox-summary: :")
+              if text.startswith("::"):
+                  text = ": :" + text[2:]
               return (
                   text.replace("&", "&amp;")
                   .replace("<", "&lt;")
@@ -1896,17 +1900,17 @@ checks:
               return targets
 
 
+          CHECKMATE_EOF
+      - name: load-2
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
           def _git_path_matches_module(
               rel_path: str, mod_parts: list[str], raw_symbol: str = ""
           ) -> bool:
               if not mod_parts:
                   return False
               p = PurePosixPath(rel_path)
-          CHECKMATE_EOF
-      - name: load-2
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               no_ext = str(p.with_suffix("")).replace("\\", "/")
               candidates = [no_ext]
               if p.name == "__init__.py" and len(p.parts) >= 2:
@@ -3688,13 +3692,13 @@ checks:
                       if dotted in {"pytest.raises", "pytest.warns", "pytest.fail"}:
                           real_count += 1
                       elif dotted.startswith("self.assert") or leaf.startswith("assert"):
-                          if leaf == "assertIsNotNone":
-                              is_not_none_count += 1
           CHECKMATE_EOF
       - name: load-3
         shell: bash
         script: |
           cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
+                          if leaf == "assertIsNotNone":
+                              is_not_none_count += 1
                           elif leaf in {"assertTrue", "assertFalse"} and node.args and _taut_is_pure_constant(node.args[0]):
                               const_count += 1
                           elif (
@@ -4697,6 +4701,7 @@ checks:
               r"|expected\s+.+,\s+got\s+"
               r"|want\s+.+,\s+got\s+"
               r"|\bgot(?:\s*[:=]|\s+)[^\n]+?\bwant(?:\s*[:=]|\s+|$)"
+              r"|=\s*[^\n,]+,\s*want(?:\s|:|$)"
               r"|\bexpect\("
               r"|\.(?:toBe|toEqual|toStrictEqual)\("
               r"|!=\s*"
@@ -5261,16 +5266,16 @@ checks:
           filtered: list[unittest.TestCase] = []
           for tc in cases:
               tid, scope, rel, _ = case_info(tc)
-              if matches_targets(tid, scope, rel, targets):
-                  filtered.append(tc)
-
-
-          class _JsonResult(unittest.TestResult):
           CHECKMATE_EOF
       - name: load-4
         shell: bash
         script: |
           cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
+              if matches_targets(tid, scope, rel, targets):
+                  filtered.append(tc)
+
+
+          class _JsonResult(unittest.TestResult):
               def _rec(self, tc: unittest.TestCase, status: str, msg: str = "") -> None:
                   tid, scope, rel, line_no = case_info(tc)
                   records.append(
@@ -6978,15 +6983,15 @@ checks:
                               pass
 
               def run(
-                  self,
-                  wt_dir: Path,
-                  env: Mapping[str, str],
-                  timeout: int,
           CHECKMATE_EOF
       - name: load-5
         shell: bash
         script: |
           cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
+                  self,
+                  wt_dir: Path,
+                  env: Mapping[str, str],
+                  timeout: int,
                   target_tests: list[str] | None = None,
               ) -> list[TestResult]:
                   if target_tests is not None and len(target_tests) == 0:
@@ -8585,12 +8590,12 @@ checks:
                                           downgraded_by_label=False,
                                       )
                                   )
-                              elif res.test_id in base_pass_set or base_test_id(
           CHECKMATE_EOF
       - name: load-6
         shell: bash
         script: |
           cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
+                              elif res.test_id in base_pass_set or base_test_id(
                                   res.test_id, adapter.name
                               ) in {base_test_id(x, adapter.name) for x in base_pass_set}:
                                   c2_fail += 1
@@ -9046,15 +9051,26 @@ checks:
                           if not discriminating:
                               c3_violation = True
                               first = b_results[0]
+                              any_failed = any(
+                                  r.status in {"failed", "error"} for r in b_results
+                              )
+                              if any_failed:
+                                  rubber_msg = (
+                                      f"New/modified test(s) targeting '{bkey}' failed with an "
+                                      f"unclassified error (not a recognized assertion/signature "
+                                      f"failure) on BASE (first: {first.test_id})"
+                                  )
+                              else:
+                                  rubber_msg = (
+                                      f"New/modified test(s) targeting '{bkey}' passed unchanged "
+                                      f"BASE code without failing any assertion (first: {first.test_id})"
+                                  )
                               violations.append(
                                   Violation(
                                       verdict=Verdict.FAIL_RUBBER_STAMP,
                                       cell="3",
                                       title=f"Rubber-stamp test in bucket {bkey}",
-                                      message=(
-                                          f"New/modified test(s) targeting '{bkey}' passed unchanged "
-                                          f"BASE code without failing any assertion (first: {first.test_id})"
-                                      ),
+                                      message=rubber_msg,
                                       file=first.file or first.test_id.split("::", 1)[0],
                                       line=first.line,
                                       test_id=first.test_id,

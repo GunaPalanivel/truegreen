@@ -117,7 +117,11 @@ def format_annotations(report: MatrixReport) -> tuple[list[str], list[str]]:
 
 
 def _escape_summary_text(value: str) -> str:
-    text = sanitize_annotation_text(value)
+    text = _strip_annotation_controls(value)
+    text = text.replace("::end-sandbox-summary::", ": :end-sandbox-summary: :")
+    text = text.replace("::sandbox-summary::", ": :sandbox-summary: :")
+    if text.startswith("::"):
+        text = ": :" + text[2:]
     return (
         text.replace("&", "&amp;")
         .replace("<", "&lt;")

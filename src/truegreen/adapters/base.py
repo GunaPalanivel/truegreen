@@ -92,6 +92,7 @@ _BASE_ASSERTION_RE = re.compile(
     r"|expected\s+.+,\s+got\s+"
     r"|want\s+.+,\s+got\s+"
     r"|\bgot(?:\s*[:=]|\s+)[^\n]+?\bwant(?:\s*[:=]|\s+|$)"
+    r"|=\s*[^\n,]+,\s*want(?:\s|:|$)"
     r"|\bexpect\("
     r"|\.(?:toBe|toEqual|toStrictEqual)\("
     r"|!=\s*"

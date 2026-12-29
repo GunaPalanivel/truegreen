@@ -755,6 +755,20 @@ def test_classify_failure_kind_go_got_want_and_method_undefined() -> None:
     assert sym_name == "ApplyCoupon"
 
 
+@pytest.mark.parametrize(
+    "msg",
+    [
+        "clamp_test.go:37: Normalize(5, 5, 5) = NaN, want 0.0",
+        "clamp_test.go:13: ClampInt(15, 0, 10) = 0, want 10",
+        "=== RUN   TestClampInt\n    clamp_test.go:13: ClampInt(15, 0, 10) = 0, want 10\n--- FAIL: TestClampInt (0.00s)",
+    ],
+)
+def test_classify_failure_kind_go_idiomatic_eq_want(msg: str) -> None:
+    kind, sym = classify_failure_kind(msg)
+    assert kind == FailureKind.ASSERTION
+    assert sym is None
+
+
 def test_base_test_id_pytest_param_containing_double_colon() -> None:
     assert (
         base_test_id("tests/test_x.py::test_fn[a::b]", "pytest")
