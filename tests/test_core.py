@@ -74,6 +74,7 @@ def test_models_enums_and_exit_codes() -> None:
         "PASS",
         "PASS_NEW_API",
         "SKIPPED",
+        "INCONCLUSIVE",
         "BEHAVIOR_DRIFT",
         "TEST_TAMPER",
         "CONTRACT_BREAK",

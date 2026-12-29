@@ -982,8 +982,17 @@ def check_integrity(
                 _int_violation(
                     rel,
                     "Modified Chainguard Check config",
-                    f"PR modified protected check file {rel}",
-                    spec_override,
+                    f"PR modified protected check file {rel}; spec-change label cannot override .chainguard/ edits",
+                    False,
+                )
+            )
+        elif name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}:
+            violations.append(
+                _int_violation(
+                    rel,
+                    "Modified reviewer policy file",
+                    f"PR modified protected reviewer policy {rel}; spec-change label cannot override policy edits",
+                    False,
                 )
             )
         elif name == "pyproject.toml":

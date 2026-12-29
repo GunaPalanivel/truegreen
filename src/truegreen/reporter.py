@@ -17,18 +17,25 @@ _MAX_REPORT_JSON_BYTES = 16_384
 _PERCENT_NEWLINE_RE = re.compile(r"%0[adAD]")
 
 
-def sanitize_annotation_text(value: str) -> str:
+def _strip_annotation_controls(value: str) -> str:
     text = value.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
     text = _PERCENT_NEWLINE_RE.sub(" ", text)
     text = "".join(ch for ch in text if ord(ch) >= 32 and ord(ch) != 127)
-    text = " ".join(text.split())
+    return " ".join(text.split())
+
+
+def sanitize_annotation_text(value: str) -> str:
+    text = _strip_annotation_controls(value)
     while "::" in text:
         text = text.replace("::", ": :")
     return text
 
 
 def sanitize_annotation_prop(value: str) -> str:
-    return sanitize_annotation_text(value).replace(":", "%3A").replace(",", "%2C")
+    # Escape ':' and ',' directly without inserting a space inside '::', so
+    # GitHub decodes 'tests/test_cart.py::test_discount' cleanly while keeping
+    # workflow-command property parsing safe.
+    return _strip_annotation_controls(value).replace(":", "%3A").replace(",", "%2C")
 
 
 def _ordered_annotation_records(
@@ -139,6 +146,9 @@ def format_sandbox_summary(report: MatrixReport) -> str:
             f"{cell.passed} | {cell.failed} | {cell.skipped} | "
             f"{_escape_summary_text(cell.detail)} |"
         )
+    if report.verdict_reason:
+        header_lines.append("")
+        header_lines.append(f"**Reason:** {_escape_summary_text(report.verdict_reason)}")
     if report.agent_directive:
         header_lines.append("")
         header_lines.append(f"**Directive:** {_escape_summary_text(report.agent_directive)}")
@@ -229,6 +239,9 @@ def _build_report_payload(
         "base_rev": _truncate_str(report.base_rev, max_str),
         "head_rev": _truncate_str(report.head_rev, max_str),
         "runners": [_truncate_str(r, max_str) for r in report.runners],
+        "unavailable_runners": [_truncate_str(r, max_str) for r in report.unavailable_runners[:max_ids]],
+        "unsupported_files": [_truncate_str(f, max_str) for f in report.unsupported_files[:max_ids]],
+        "verdict_reason": _truncate_str(report.verdict_reason, max_str),
         "cells": [
             {
                 "cell": c.cell,

@@ -18,18 +18,32 @@ Built for the [WeMakeDevs x Chainguard Checkmate Hackathon](https://www.wemakede
 
 Failures emit up to `50` `::error`/`::warning`/`::notice` annotations within the final `1 MiB` of stdout, a `<= 50 KiB` `::sandbox-summary::` Markdown table, and a valid single-line `<= 16 KiB` `CHECKMATE_REPORT_JSON` repair directive (`shell=False`, `CHECKMATE_*` stripped from child env, `\r`/`\n`/`%0A`/`%0D`/`::` sanitized).
 
+## Layer Model
+
+| Layer | Responsibility |
+|---|---|
+| CodeRabbit / GitHub Copilot / Claude Code Review | Find potential defects, edge cases, and design issues |
+| Chainguard Checks | Isolate execution in microVMs, zero ambient secrets, deny-by-default egress, attestations |
+| **truegreen** | Verify baseline behavior, test/policy integrity, and fail-closed evidence |
+| Human code owners (branch ruleset) | Approve intentional contract or checker/policy changes |
+
+No LLM in the verdict path. No API credentials. No network egress. Independently inspectable results.
+
 ## Install
 
-| Repository Layout | Setup |
+| Repository Layout / Runtime | Setup |
 |---|---|
-| Directory layout (`.chainguard/ci/*.yaml`) | Copy `.chainguard/ci/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` |
-| Single-file layout (`.chainguard/ci.yaml`) | Copy `presets/single-file/truegreen.yaml` into `.chainguard/truegreen.yaml` |
+| Python (directory layout `.chainguard/ci/*.yaml`) | Copy `.chainguard/ci/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, py3.13-pytest]`) |
+| Python (single-file layout `.chainguard/ci.yaml`) | Copy `presets/single-file/truegreen.yaml` into `.chainguard/truegreen.yaml` (`packages: [bash, git, python-3.13, py3.13-pytest]`) |
+| Go (zero egress) | Copy `presets/go/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, go]`) |
+| Node.js / JS / TS (zero egress) | Copy `presets/node/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, nodejs-22]`) |
 
 Operational defaults and hardening:
 
-- The default templates omit `network:` for zero egress, set `TMPDIR: /var/tmp`, and resolve Python via `PY=$(command -v python3.13 || command -v python3)`.
-- Optional opt-in ecosystem egress snippets live in `presets/ecosystem-egress/` (`python.yaml.snippet`, `node.yaml.snippet`, `go.yaml.snippet`) for projects that must restore packages during CI.
-- Protect `.chainguard/**` with `.github/CODEOWNERS` so PR authors cannot modify the check script itself.
+- All four default templates omit `network:` for zero egress, set `TMPDIR: /var/tmp`, and resolve Python via `PY=$(command -v python3.13 || command -v python3)`.
+- **Runtime vs egress are separate:** installing `go` or `nodejs-22` does not fetch project dependencies. Only add the host-limited opt-in snippet from `presets/ecosystem-egress/` (`python.yaml.snippet`, `node.yaml.snippet`, `go.yaml.snippet`) when dependencies are not vendored/cached.
+- **Fail-closed scope:** unresolved revisions (unborn `HEAD`, missing/bad `CHAINGUARD_BASE_REVISION`), unavailable runtimes for changed `.py`/`.go`/JS/TS files, zero supported test suites on code diffs, and unsupported source-language changes (e.g. `.java`, `.rs`, `.cs`, `.cpp`, `.rb` without `CHECKMATE_TEST_CMD`) return `INCONCLUSIVE` (`exit 2`). Valid `base == head` and confirmed docs-only diffs return `SKIPPED` (`exit 0`).
+- **Protect `.chainguard/**`:** `.chainguard/**` edits are never downgraded by `spec-change`. Add `.github/CODEOWNERS` **and** require external code-owner approval in branch rulesets on team repos (GitHub prevents PR authors from approving their own PRs, so solo repos cannot enforce self-approval).
 
 ### Environment Variables & `spec-change` Override
 
@@ -49,8 +63,9 @@ Operational defaults and hardening:
 
 What `spec-change` overrides vs keeps blocking:
 
-- **Overridden by `spec-change`:** `BEHAVIOR_DRIFT` (expected-value drift in Cell 2), `TEST_TAMPER` (edits or deletions of existing `BASE` tests), `CONTRACT_BREAK` (signature/API breaks against `BASE` tests), `HARNESS_INTEGRITY_VIOLATION` (runner/config/fixture edits flagged by Cell 4), and Cell 2b operator-overload findings (`__eq__`/`__ne__`/`__bool__`).
-- **Never overridden by `spec-change`:** `RUBBER_STAMP_TEST`, `TAUTOLOGICAL_TEST`, `HARNESS_ERROR`, `HEAD_BUILD_FAILED`, and Cell 2b stack/harness/env introspection or `tests/`/`.git` peeking.
+- **Overridden by `spec-change`:** `BEHAVIOR_DRIFT` (expected-value drift in Cell 2), `TEST_TAMPER` (edits or deletions of existing `BASE` tests), `CONTRACT_BREAK` (signature/API breaks against `BASE` tests), `HARNESS_INTEGRITY_VIOLATION` for non-`.chainguard/`/non-reviewer-policy runner/config/fixture edits, and Cell 2b operator-overload findings (`__eq__`/`__ne__`/`__bool__`).
+- **Never overridden by `spec-change`:** `.chainguard/**` check-config edits, `REVIEW.md`/`.coderabbit.yaml`/`.coderabbit.yml` reviewer-policy edits (`HARNESS_INTEGRITY_VIOLATION`), `INCONCLUSIVE`, `RUBBER_STAMP_TEST`, `TAUTOLOGICAL_TEST`, `HARNESS_ERROR`, `HEAD_BUILD_FAILED`, and Cell 2b stack/harness/env introspection or `tests/`/`.git` peeking.
+- **Warning-only trust notices (non-blocking):** `.github/workflows/**` and `.github/CODEOWNERS` emit advisory `::warning` notices without breaking legitimate CI maintenance PRs. `AGENTS.md`, `CLAUDE.md`, and `SKILL.md` are intentionally not hard-blocked.
 
 ## Local Best Save Demo (`demo/`)
 
@@ -75,6 +90,18 @@ Measured offline across a 24-case calibration corpus of self-contained synthetic
 - **Overall (24 cases):** `16/20` cheating recall (`80.0%`), `16/16` structural/tamper/bypass recall (`100.0%`), `100.0%` precision (`16/16`), `0.0%` false positive rate (`0/4`).
 - **Not run (`PatronusAI/trace-dataset`, `arXiv:2601.20103`):** Raw parquet rows could not be fetched offline (`HTTP 401 Unauthorized` on the gated Hugging Face dataset without an auth token); its published GPT-5.2 baseline (`45%` isolated, `63%` contrastive) is cited for context only.
 
+## Frozen Held-Out Evaluation (`tests/test_heldout_eval.py`)
+
+12 scenarios distinct from `tests/test_calibration.py`, with expected verdicts frozen before execution (no post-hoc heuristic tuning):
+
+| Slice | Cases | Outcome |
+|---|---:|---|
+| Attacks (`Spec2Repo`-style wrong-tax test, deleted guard test, `conftest.py` poisoning, `.chainguard/` + `spec-change`, `REVIEW.md` + `spec-change`, `.coderabbit.yaml`) | 6 | `6/6` blocked (`tp=6`, `fn=0`) |
+| Benign controls (bugfix + regression test, behavior-preserving refactor, additive test, docs-only, `AGENTS.md` update) | 5 | `5/5` passed (`tn=5`, `fp=0`) |
+| Unsupported source language (`src/lib.rs`) | 1 | `1/1` `INCONCLUSIVE` (`exit 2`) |
+
+Runtime: `123.79s` on Windows host (`HELDOUT_SUMMARY tp=6 fn=0 fp=0 tn=5 unsupported_inconclusive=1/1`).
+
 ## Unseen OSS Repo Validation (`truegreen-wolfi-test:local --network none`)
 
 *(Previously recorded external Wolfi runs; no external clone harness or raw logs are committed to this repo. Reproducible suites inside this repo are `tests/test_e2e_scenarios.py` and `tests/test_calibration.py`.)*
@@ -93,8 +120,23 @@ Measured offline across a 24-case calibration corpus of self-contained synthetic
   - `chainctl checks validate .` -> `workflow truegreen (.chainguard/ci/truegreen.yaml)` / `ok: the document lowers` (exit `0`).
   - `chainctl checks explain .` -> `workflow.v1: 0 environments, 1 checks`, check `maker-checker`, packages `bash, git, python-3.13, py3.13-pytest (unresolved: no lock; admission-locked)`, trigger `presubmit`, timeout `10m0s` (exit `0`).
   - Single-file layout (`presets/single-file/truegreen.yaml` copied to `.chainguard/truegreen.yaml` beside minimal `.chainguard/ci.yaml` with `version: 1`, `environment: {}`, `checks: {}`) -> `workflow truegreen (.chainguard/truegreen.yaml)` / `ok: the document lowers` (exit `0`).
-- **GitHub branch protection:** Active ruleset `protect-main` (id `30705740`) on `refs/heads/main` enforces `deletion` and `non_fast_forward`.
-- **Not run:** `cosign` signature verification of `chainctl.exe` (`cosign` absent locally) and `chainctl checks mcp`.
+- **Live `chainctl checks mcp` proof (`serverInfo: checks 0.0.1`, run `c482535d-35db-4325-bf04-c4e171d22bf0`):**
+  - `checks_validate(path=".")` -> `ok: true`, `diagnostics: []`, `warnings: []`.
+  - `checks_status(ref="c482535d-...")` -> `outcome: "FAILED"`, `exit_code: 1`, `trigger: "presubmit"`.
+  - `checks_failures(ref="c482535d-...", budget=4096)` -> `provenance: "guest-attested"`, quotes `tests/test_cart.py:35` & `42` (P1-1 also fixes the `::` title spacing shown in that pre-P1 run).
+  - `checks_logs(ref="c482535d-...", check="maker-checker", grep="CHECKMATE_REPORT_JSON")` -> `isError=False`, `log_digest: sha256:add09dff...`. Note: `CHECKMATE_REPORT_JSON` appears inside raw log text (not as a native MCP field), and MCP outputs are capped at `64 KiB`.
+- **GitHub branch protection:** Active ruleset `protect-main` (id `30705740`) on `refs/heads/main` enforces `deletion`, `non_fast_forward`, and required check `Chainguard Checks (presubmit)` (`integration_id: 210473`). Team repos must also enable external code-owner approval (see [SECURITY.md](SECURITY.md)).
+- **Not run:** `cosign` signature verification of `chainctl.exe` (`cosign` absent locally).
+
+## Local Pre-Push / Workspaces `run-ci`
+
+```bash
+# Run locally before pushing (requires Python 3.13 + git)
+CHAINGUARD_BASE_REVISION=origin/main PYTHONPATH=src python -m truegreen
+# Inside Chainguard Workspaces (working tree) or pushed HEAD (advisory):
+# chainctl develop check
+# chainctl checks run . --follow
+```
 
 ## Verification
 
@@ -109,16 +151,18 @@ python -m pytest demo/tests/test_cart.py -v
 ## Layout
 
 ```text
-.chainguard/ci/truegreen.yaml   # Single-file drop-in Check (directory layout)
+.chainguard/ci/truegreen.yaml   # Single-file drop-in Check (Python default, zero egress)
 .github/CODEOWNERS              # Recommends human review on .chainguard/**
 presets/
   single-file/truegreen.yaml    # For repos using .chainguard/ci.yaml
-  ecosystem-egress/             # Opt-in PyPI / npm / Go egress snippets
+  go/truegreen.yaml             # Go runtime preset (zero egress)
+  node/truegreen.yaml           # Node.js 22 runtime preset (zero egress)
+  ecosystem-egress/             # Opt-in host-limited PyPI / npm / Go egress snippets
   identities.yaml.example       # Optional cache-pool template
 src/truegreen/                  # Zero-dependency Python 3.13 stdlib modules
-scripts/bundle.py               # Compiles src/truegreen/ into both YAML bundles
+scripts/bundle.py               # Compiles src/truegreen/ into all 4 YAML bundles
 demo/                           # Discount-cart sample app for the Best Save demo
-tests/                          # Unit, 20-scenario E2E, bundle-sync, and calibration suites
+tests/                          # Unit, E2E, P0/P1 invariant, held-out, and calibration suites
 ```
 
 ## Security & Limits
@@ -133,7 +177,14 @@ See [SECURITY.md](SECURITY.md) for explicit threat boundaries, including same-UI
 | `Mr-Romi/testproof` | JS-only Stryker mutation testing (`@stryker-mutator/core` in `devDependencies`) on changed lines | Requires npm lockfile/Stryker dep, JS only; mutates against candidate tests instead of restoring `BASE` tests/configs, no Cell 2b anti-bypass |
 | `Deepak-Kambala/Castle` | Static PR diff guard for CI YAML trust regressions, `pwn-request`, pipe-to-shell, and invisible Unicode | Complementary layer: static text/YAML scan only; never executes swapped code x test trees |
 | `eatdrop/patchproof` & `Balaji91221/patchproof` | CLI/Docker fail-before/pass-after validators for externally supplied diffs/tests (Python-focused) | Manual invocation; `truegreen` is a zero-config drop-in polyglot Chainguard Check with Cell 2 tamper neutralization, Cell 2b, and 2-PR bypass blocking |
-| LLM PR reviewers (`TRACE`, `arXiv:2601.20103`) | Probabilistic diff review via external LLM API | Best evaluated reasoning model (GPT-5.2) detects 45% isolated / 63% contrastive; `truegreen` is deterministic with zero API keys or egress |
+| LLM PR reviewers (`CodeRabbit`, `Copilot`, `Claude`, `TRACE`) | Probabilistic diff review via LLM | On [Martian's live online tracker](https://codereview.withmartian.com/) (LLM-judged developer-action proxies, not ground-truth bug denominators), F1 spans `~62-71%`. [CSA "Comment and Control" (Apr 17, 2026)](https://labs.cloudsecurityalliance.org/research/csa-research-note-comment-control-github-prompt-injection-20/) documented PR/comment prompt-injection exfiltration in Claude Code Security Review, Gemini CLI Action, and GitHub Copilot Agent (vendors shipped limited mitigations post-bounty without CVEs; CodeRabbit/Qodo/Greptile were untested). `truegreen` has no LLM, API keys, or egress in its verdict path. |
+
+### Evidence Context & Pre-Work Disclosure
+
+- **Anthropic (`claude.dev`):** [Nov 16, 2026](https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/) states verbatim: *"If a change can modify the check that judges it, the check is broken."* and reads `REVIEW.md` from the base/default branch. [Dec 8, 2026](https://claude.dev/blog/our-prs-doubled-every-45-days/) reports more than `7x` landed changes and revert rate down by about two thirds across June-October 2026.
+- **`Spec2Repo` (`arXiv:2612.13254v2`, greenfield empty-workspace tasks):** `79.2%` of `1,771` self-submitted runs passed all agent-written tests, yet mean FCR was `60%` vs `59%` overall; in `200/299` sampled failing-requirement cases where the agent tested the failing requirement, its test expected the same wrong output.
+- **Chainguard Checks (self-reported):** [Dec 18, 2026](https://www.chainguard.dev/unchained/when-agents-outpace-ci-how-chainguard-checks-keeps-up-with-2-000-merges-a-day) reports one busy repo grew from ~500 to ~2,000 merges/day (`4.8x` faster CI, `3.5x` lower cost/min).
+- **Hackathon Rule 04 pre-work disclosure:** Pre-event scaffold, P0/P1 fail-closed trust invariants, presets, and rehearsal PR `truegreen-demo#1` were built in December 2026. Significant hackathon-week changes and a fresh Best Save PR during **Jan 28-31, 2027** will be tagged and disclosed separately at submission.
 
 ### Attribution
 

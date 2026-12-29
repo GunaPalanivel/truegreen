@@ -1,5 +1,8 @@
-# Optional egress snippet for Go repos with uncached Go modules.
-# Add inside the check definition in .chainguard/ci/truegreen.yaml (or .chainguard/truegreen.yaml).
+# Optional host-limited egress snippet for Go repos with uncached Go modules.
+# Runtime installation is separate: start from presets/go/truegreen.yaml
+# (environment.packages: [bash, git, python-3.13, go]), which has zero egress
+# by default. Only add this network block inside maker-checker when your repo
+# must fetch dependencies during CI.
 network:
   egress:
     - proxy.golang.org

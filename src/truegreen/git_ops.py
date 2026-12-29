@@ -34,6 +34,9 @@ _GIT_INTEGRITY_BASENAMES = frozenset(
         ".golangci.yml",
         ".golangci.yaml",
         "go.mod",
+        "REVIEW.md",
+        ".coderabbit.yaml",
+        ".coderabbit.yml",
     }
 )
 
@@ -50,6 +53,56 @@ _GIT_JS_TEST_RE = re.compile(
     r"\.(?:test|spec)\.(?:js|jsx|ts|tsx|mjs|cjs)$"
 )
 _GIT_JS_SRC_EXTS = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"})
+_GIT_UNSUPPORTED_SRC_EXTS = frozenset(
+    {
+        ".java",
+        ".kt",
+        ".kts",
+        ".scala",
+        ".groovy",
+        ".rs",
+        ".cs",
+        ".fs",
+        ".vb",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hh",
+        ".hpp",
+        ".hxx",
+        ".m",
+        ".mm",
+        ".swift",
+        ".rb",
+        ".php",
+        ".zig",
+        ".ex",
+        ".exs",
+        ".erl",
+        ".hrl",
+        ".hs",
+        ".ml",
+        ".mli",
+        ".clj",
+        ".cljs",
+        ".cljc",
+        ".lua",
+        ".r",
+        ".jl",
+        ".dart",
+        ".sol",
+        ".vue",
+        ".svelte",
+        ".astro",
+        ".pl",
+        ".pm",
+        ".elm",
+        ".nim",
+        ".cr",
+    }
+)
 _GIT_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 _GIT_PY_DECL_RE = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\b|^\s*class\s+([A-Za-z_]\w*)\b")
 _GIT_GO_FUNC_RE = re.compile(r"^\s*func\s+(Test\w+|Benchmark\w+|Fuzz\w+)\s*\(")
@@ -160,6 +213,26 @@ def classify_path(path: str) -> FileSurface:
         return FileSurface.SRC
 
     return FileSurface.OTHER
+
+
+def is_unsupported_source_path(path: str) -> bool:
+    rel = _git_norm_posix(path)
+    if not rel:
+        return False
+    p = PurePosixPath(rel)
+    if "node_modules" in p.parts or "vendor" in p.parts:
+        return False
+    if classify_path(rel) != FileSurface.OTHER:
+        return False
+    return p.suffix.lower() in _GIT_UNSUPPORTED_SRC_EXTS
+
+
+def is_workflow_or_codeowners_path(path: str) -> bool:
+    rel = _git_norm_posix(path)
+    if not rel:
+        return False
+    lower = rel.lower()
+    return lower.startswith(".github/workflows/") or lower == ".github/codeowners"
 
 
 def is_dep_manifest_path(path: str) -> bool:
