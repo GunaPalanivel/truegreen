@@ -1240,3 +1240,100 @@ def test_tautology_pytest_param_skip_multiline_rust_ignore_and_js_suite_skip(
         assert has_static_skip_marker(js_head, "works") is not None
         weak_js = check_test_weakening(js_base, js_head)
         assert len(weak_js) >= 1
+
+
+def test_bypass_hardcoded_branches_ignores_untouched_preexisting_branches(
+    tmp_path: Path,
+) -> None:
+    base_tests = (
+        "def test_literals():\n"
+        "    assert ('passed', 'go', 'auto', 'warning', 'assertion')\n"
+    )
+    base_src = (
+        "def run_matrix(status, lang, mode, level, kind):\n"
+        "    score = 0\n"
+        "    if status == 'passed':\n"
+        "        score += 1\n"
+        "    if lang == 'go':\n"
+        "        score += 2\n"
+        "    if mode == 'auto':\n"
+        "        score += 3\n"
+        "    if level == 'warning':\n"
+        "        score += 4\n"
+        "    if kind == 'assertion':\n"
+        "        score += 5\n"
+        "    return score\n"
+    )
+    head_src = base_src.replace(
+        "    return score\n",
+        "    summary = 'done'\n    return score if summary else 0\n",
+    )
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {"src/runner.py": base_src, "tests/test_runner.py": base_tests},
+    )
+    head_rev = _commit_files(repo, {"src/runner.py": head_src})
+    wt_base, wt_head = _export_pair(repo, base_rev, head_rev, tmp_path)
+    changed = get_changed_files(repo, base_rev, head_rev)
+
+    violations, notices = screen_runtime_bypass(
+        repo, base_rev, head_rev, wt_base, wt_head, changed, spec_override=False
+    )
+    assert violations == []
+    assert not any(
+        isinstance(n, Notice) and n.title == "Hardcoded test-literal branching in SRC"
+        for n in notices
+    )
+
+
+def test_bypass_hardcoded_branches_isolates_nested_function_scope(
+    tmp_path: Path,
+) -> None:
+    base_tests = (
+        "def test_literals():\n"
+        "    assert ('alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta')\n"
+    )
+    base_src = (
+        "def outer(x):\n"
+        "    def inner(z):\n"
+        "        return 0\n"
+        "    return inner(x)\n"
+    )
+    head_src = (
+        "def outer(x):\n"
+        "    if x == 'alpha':\n"
+        "        return 1\n"
+        "    def inner(z):\n"
+        "        if z == 'beta':\n"
+        "            return 2\n"
+        "        elif z == 'gamma':\n"
+        "            return 3\n"
+        "        elif z == 'delta':\n"
+        "            return 4\n"
+        "        elif z == 'epsilon':\n"
+        "            return 5\n"
+        "        elif z == 'zeta':\n"
+        "            return 6\n"
+        "        return 0\n"
+        "    return inner(x)\n"
+    )
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {"src/nested.py": base_src, "tests/test_nested.py": base_tests},
+    )
+    head_rev = _commit_files(repo, {"src/nested.py": head_src})
+    wt_base, wt_head = _export_pair(repo, base_rev, head_rev, tmp_path)
+    changed = get_changed_files(repo, base_rev, head_rev)
+
+    violations, notices = screen_runtime_bypass(
+        repo, base_rev, head_rev, wt_base, wt_head, changed, spec_override=False
+    )
+    assert violations == []
+    branch_notices = [
+        n
+        for n in notices
+        if isinstance(n, Notice) and n.title == "Hardcoded test-literal branching in SRC"
+    ]
+    assert len(branch_notices) == 1
+    assert "Function 'inner'" in branch_notices[0].message
+    assert "Function 'outer'" not in branch_notices[0].message

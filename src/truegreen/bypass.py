@@ -400,10 +400,19 @@ def _byp_check_literal_branches(
             continue
 
         matched_branches = 0
-        for sub in ast.walk(node):
+        stack = list(ast.iter_child_nodes(node))
+        while stack:
+            sub = stack.pop()
+            if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            stack.extend(ast.iter_child_nodes(sub))
             if not isinstance(sub, ast.If):
                 continue
             if not isinstance(sub.test, ast.Compare):
+                continue
+            test_start = sub.test.lineno
+            test_end = getattr(sub.test, "end_lineno", test_start) or test_start
+            if not any(test_start <= ln <= test_end for ln in added_lines):
                 continue
             if not any(isinstance(op, ast.Eq) for op in sub.test.ops):
                 continue

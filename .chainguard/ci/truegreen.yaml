@@ -4458,10 +4458,19 @@ checks:
                       continue
 
                   matched_branches = 0
-                  for sub in ast.walk(node):
+                  stack = list(ast.iter_child_nodes(node))
+                  while stack:
+                      sub = stack.pop()
+                      if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                          continue
+                      stack.extend(ast.iter_child_nodes(sub))
                       if not isinstance(sub, ast.If):
                           continue
                       if not isinstance(sub.test, ast.Compare):
+                          continue
+                      test_start = sub.test.lineno
+                      test_end = getattr(sub.test, "end_lineno", test_start) or test_start
+                      if not any(test_start <= ln <= test_end for ln in added_lines):
                           continue
                       if not any(isinstance(op, ast.Eq) for op in sub.test.ops):
                           continue
@@ -4599,6 +4608,9 @@ checks:
 
           # --- truegreen/adapters/base.py ---
           _BASE_DID_NOT_RAISE_RE = re.compile(r"\bDID NOT RAISE\b")
+          _BASE_ESM_MISSING_EXPORT_RE = re.compile(
+              r"The requested module ['\"]([^'\"]+)['\"] does not provide an export named ['\"]([^'\"]+)['\"]"
+          )
           _BASE_SYNTAX_RE = re.compile(
               r"\b(?:SyntaxError|IndentationError|TabError)\b"
               r"|syntax error:"
@@ -4643,7 +4655,8 @@ checks:
               ),
               (
                   re.compile(
-                      r"TypeError:\s*(?:[A-Za-z_$][\w$]*\.)?([A-Za-z_$][\w$]*) is not a function"
+                      r"(?:TypeError:[ \t]*|(?:^|\n)name:[ \t]*TypeError[ \t]*\r?\n(?:(?:code|error):[^\n]*\r?\n)*(?:error:[ \t]*)?)"
+                      r"(?:[A-Za-z_$][\w$]*\.)?([A-Za-z_$][\w$]*) is not a function"
                   ),
                   "single",
               ),
@@ -4844,12 +4857,36 @@ checks:
               return build_child_env(env, tmp_root, extra=extra)
 
 
+          def _base_normalize_esm_module(mod: str, export_name: str) -> str:
+              raw = mod.strip()
+              if raw.startswith("file://") or raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":"):
+                  clean = Path(raw.removeprefix("file://")).stem
+                  return f"{clean}.{export_name}" if clean else export_name
+              if raw.startswith(("./", "../")):
+                  clean = raw
+                  while clean.startswith(("./", "../")):
+                      clean = clean[2:] if clean.startswith("./") else clean[3:]
+                  for ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"):
+                      if clean.endswith(ext):
+                          clean = clean[: -len(ext)]
+                          break
+                  clean = clean.strip("/")
+                  return f"{clean}.{export_name}" if clean else export_name
+              return export_name
+
+
           def classify_failure_kind(text: str) -> tuple[FailureKind, Optional[str]]:
               if not text or not text.strip():
                   return FailureKind.OTHER, None
 
               if _BASE_DID_NOT_RAISE_RE.search(text):
                   return FailureKind.ASSERTION, None
+
+              esm_match = _BASE_ESM_MISSING_EXPORT_RE.search(text)
+              if esm_match:
+                  return FailureKind.MISSING_SYMBOL, _base_normalize_esm_module(
+                      esm_match.group(1), esm_match.group(2)
+                  )
 
               if _BASE_SYNTAX_RE.search(text):
                   return FailureKind.SYNTAX, None
@@ -5075,6 +5112,12 @@ checks:
           _PY_IMPORT_PYTEST_RE = re.compile(
               r"^\s*(?:import\s+pytest\b|from\s+pytest(?:\.|\s+import\b))"
           )
+          _PY_UNITTEST_CLASS_RE = re.compile(
+              r"^\s*class\s+\w+\s*\([^)]*\b(?:TestCase|IsolatedAsyncioTestCase)\b"
+          )
+          _PY_BARE_DEF_RE = re.compile(r"^(?:async\s+)?def\s+test_\w+\s*\(")
+          _PY_BARE_CLASS_RE = re.compile(r"^class\s+Test\w+\b")
+          _PY_INDENTED_DEF_RE = re.compile(r"^\s+(?:async\s+)?def\s+test_\w+\s*\(")
 
           _PY_UNITTEST_SCRIPT = r"""
           import inspect
@@ -5224,6 +5267,11 @@ checks:
                       }
                   )
 
+          CHECKMATE_EOF
+      - name: load-4
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               def addSuccess(self, test: unittest.TestCase) -> None:
                   super().addSuccess(test)
                   self._rec(test, "passed")
@@ -5284,11 +5332,6 @@ checks:
                       return any(
                           isinstance(item, str)
                           and bool(re.match(r"^\s*pytest\b", item, re.IGNORECASE))
-          CHECKMATE_EOF
-      - name: load-4
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           for item in val
                       )
                   return False
@@ -5366,6 +5409,111 @@ checks:
               return False
 
 
+          def _py_is_unittest_runner_module(mod: str) -> bool:
+              if mod == "unittest":
+                  return True
+              return (
+                  mod.startswith("unittest.")
+                  and mod != "unittest.mock"
+                  and not mod.startswith("unittest.mock.")
+              )
+
+
+          def _py_base_is_testcase(base: ast.expr) -> bool:
+              if isinstance(base, ast.Name):
+                  return base.id in {"TestCase", "IsolatedAsyncioTestCase"}
+              if isinstance(base, ast.Attribute):
+                  return base.attr in {"TestCase", "IsolatedAsyncioTestCase"}
+              return False
+
+
+          def _py_text_uses_unittest(text: str) -> bool:
+              for line in text.splitlines():
+                  if _PY_UNITTEST_CLASS_RE.match(line):
+                      return True
+                  imp_match = re.match(r"^\s*import\s+(.+)", line)
+                  if imp_match:
+                      for part in imp_match.group(1).split("#", 1)[0].split(","):
+                          tokens = part.strip().split()
+                          if tokens and _py_is_unittest_runner_module(tokens[0]):
+                              return True
+                      continue
+                  from_match = re.match(r"^\s*from\s+([A-Za-z_][\w.]*)\s+import\s+(.+)", line)
+                  if from_match:
+                      mod = from_match.group(1)
+                      if mod == "unittest":
+                          names_part = from_match.group(2).split("#", 1)[0]
+                          for part in names_part.split(","):
+                              cleaned = part.strip().lstrip("(").rstrip(")")
+                              if not cleaned:
+                                  continue
+                              name = cleaned.split()[0]
+                              if name != "mock":
+                                  return True
+                      elif _py_is_unittest_runner_module(mod):
+                          return True
+              return False
+
+
+          def _py_source_uses_unittest(path: Path) -> bool:
+              try:
+                  text = path.read_text(encoding="utf-8")
+              except OSError:
+                  return False
+              try:
+                  tree = ast.parse(text)
+              except SyntaxError:
+                  return _py_text_uses_unittest(text)
+
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          if _py_is_unittest_runner_module(alias.name):
+                              return True
+                  elif isinstance(node, ast.ImportFrom):
+                      mod = node.module or ""
+                      if mod == "unittest":
+                          if any(alias.name != "mock" for alias in node.names):
+                              return True
+                      elif _py_is_unittest_runner_module(mod):
+                          return True
+                  elif isinstance(node, ast.ClassDef):
+                      if any(_py_base_is_testcase(base) for base in node.bases):
+                          return True
+              return False
+
+
+          def _py_source_has_bare_pytest(path: Path) -> bool:
+              try:
+                  text = path.read_text(encoding="utf-8")
+              except OSError:
+                  return False
+              try:
+                  tree = ast.parse(text)
+              except SyntaxError:
+                  if _py_text_uses_unittest(text):
+                      return False
+                  lines = text.splitlines()
+                  if any(_PY_BARE_DEF_RE.match(line) for line in lines):
+                      return True
+                  has_test_class = any(_PY_BARE_CLASS_RE.match(line) for line in lines)
+                  has_indented_test_def = any(_PY_INDENTED_DEF_RE.match(line) for line in lines)
+                  return has_test_class and has_indented_test_def
+
+              for node in tree.body:
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                      if node.name.startswith("test_"):
+                          return True
+                  elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                      if any(_py_base_is_testcase(base) for base in node.bases):
+                          continue
+                      for item in node.body:
+                          if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                              if item.name.startswith("test_"):
+                                  return True
+              return False
+
+
           def has_pytest_indicators(wt_dir: Path) -> bool:
               if not wt_dir.is_dir():
                   return False
@@ -5389,7 +5537,15 @@ checks:
               for tf in test_files:
                   if _py_source_imports_pytest(tf):
                       return True
-              return False
+
+              named_test_files = [
+                  tf
+                  for tf in test_files
+                  if tf.name.startswith("test_") or tf.name.endswith("_test.py")
+              ]
+              if any(_py_source_uses_unittest(tf) for tf in named_test_files):
+                  return False
+              return any(_py_source_has_bare_pytest(tf) for tf in named_test_files)
 
 
           def _py_has_python_tests(wt_dir: Path, changed_files: list[ChangedFile]) -> bool:
@@ -6833,6 +6989,11 @@ checks:
                           tool, bin_path, wt_dir, env, timeout, target_tests
                       )
 
+          CHECKMATE_EOF
+      - name: load-5
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   all_files = _node_discover_test_files(wt_dir)
                   if not all_files:
                       return []
@@ -7005,11 +7166,6 @@ checks:
                   wt_dir: Path,
                   env: Mapping[str, str],
                   timeout: int,
-          CHECKMATE_EOF
-      - name: load-5
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   target_tests: list[str] | None = None,
               ) -> list[TestResult]:
                   if target_tests is not None and len(target_tests) == 0:
@@ -8424,6 +8580,11 @@ checks:
                                           message=res.message or f"Baseline passing test {res.test_id} failed against HEAD src",
                                           file=res.file,
                                           line=res.line,
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                           test_id=res.test_id,
                                           downgraded_by_label=spec_override,
                                       )
@@ -8583,11 +8744,6 @@ checks:
                                       if rel_pkg not in go_targets:
                                           go_targets.append(rel_pkg)
                                   else:
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                       for tname in sorted(touched):
                                           go_targets.append(f"{rel_pkg}::{tname}")
                               run_targets = go_targets

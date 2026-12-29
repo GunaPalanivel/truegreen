@@ -860,3 +860,124 @@ def test_adapters_respect_explicit_empty_path_without_parent_leak(
     assert cmd_adapter.is_available(wt_go, env=empty_env)[0] is False
     cmd_res = cmd_adapter.run(wt_go, env=empty_env, timeout=15)
     assert len(cmd_res) == 1 and cmd_res[0].failure_kind == FailureKind.INFRA
+
+
+def test_classify_failure_kind_node_esm_and_multiline_tap_typeerror() -> None:
+    kind_rel, sym_rel = classify_failure_kind(
+        "name: SyntaxError\n"
+        "error: The requested module './ledger.js' does not provide an export named 'largestCredit'"
+    )
+    assert kind_rel == FailureKind.MISSING_SYMBOL
+    assert sym_rel == "ledger.largestCredit"
+
+    kind_file_url, sym_file_url = classify_failure_kind(
+        "SyntaxError: The requested module 'file:///tmp/work/src/ledger.js' "
+        "does not provide an export named 'largestCredit'"
+    )
+    assert kind_file_url == FailureKind.MISSING_SYMBOL
+    assert sym_file_url == "ledger.largestCredit"
+
+    kind_sub, sym_sub = classify_failure_kind(
+        "name: SyntaxError\n"
+        "error: The requested module './sub/ledger.mjs' does not provide an export named 'largestCredit'"
+    )
+    assert kind_sub == FailureKind.MISSING_SYMBOL
+    assert sym_sub in {"sub/ledger.largestCredit", "sub.ledger.largestCredit"}
+
+    kind_ns_code, sym_ns_code = classify_failure_kind(
+        "name: TypeError\n"
+        "code: ERR_INVALID\n"
+        "error: L.largestCredit is not a function"
+    )
+    assert kind_ns_code == FailureKind.MISSING_SYMBOL
+    assert sym_ns_code == "largestCredit"
+
+    kind_ns, sym_ns = classify_failure_kind(
+        "name: TypeError\n"
+        "ledger.largestCredit is not a function"
+    )
+    assert kind_ns == FailureKind.MISSING_SYMBOL
+    assert sym_ns == "largestCredit"
+
+    kind_syn, sym_syn = classify_failure_kind("SyntaxError: Unexpected token '}'")
+    assert kind_syn == FailureKind.SYNTAX
+    assert sym_syn is None
+
+
+def test_python_pytest_adapter_bare_pytest_and_unittest_helpers(
+    tmp_path: Path,
+) -> None:
+    pytest_adapter = PythonPytestAdapter()
+    unittest_adapter = PythonUnittestAdapter()
+
+    # 1. Bare pytest function without pytest.ini, conftest.py, pyproject.toml, or import pytest
+    bare_fn = _write_tree(
+        tmp_path / "bare_fn",
+        {
+            "pricing.py": "def apply_fee(x):\n    return x\n",
+            "tests/test_pricing.py": "def test_apply_fee():\n    assert 1 == 1\n",
+        },
+    )
+    changed_pricing = [_changed("tests/test_pricing.py", FileSurface.TEST)]
+    assert pytest_adapter.detect(bare_fn, changed_pricing) is True
+    assert unittest_adapter.detect(bare_fn, changed_pricing) is False
+
+    # 2. Bare pytest using unittest.mock must still select pytest
+    bare_mock = _write_tree(
+        tmp_path / "bare_mock",
+        {
+            "pricing.py": "def apply_fee(x):\n    return x\n",
+            "tests/test_pricing.py": (
+                "from unittest.mock import patch\n\n"
+                "def test_apply_fee():\n"
+                "    with patch('pricing.apply_fee', return_value=1):\n"
+                "        assert 1 == 1\n"
+            ),
+        },
+    )
+    assert pytest_adapter.detect(bare_mock, changed_pricing) is True
+    assert unittest_adapter.detect(bare_mock, changed_pricing) is False
+
+    # 3. Bare Test* class (not inheriting unittest.TestCase)
+    bare_cls = _write_tree(
+        tmp_path / "bare_cls",
+        {
+            "pricing.py": "def apply_fee(x):\n    return x\n",
+            "tests/test_pricing.py": (
+                "class TestPricing:\n"
+                "    def test_ok(self):\n"
+                "        assert True\n"
+            ),
+        },
+    )
+    assert pytest_adapter.detect(bare_cls, changed_pricing) is True
+    assert unittest_adapter.detect(bare_cls, changed_pricing) is False
+
+    # 4. Pure unittest repo with a non-test helper file defining test_helper()
+    unit_with_helper = _write_tree(
+        tmp_path / "unit_with_helper",
+        {
+            "calc.py": "def add(a, b):\n    return a + b\n",
+            "tests/helpers.py": "def test_helper():\n    pass\n",
+            "tests/test_calc.py": (
+                "import unittest\n\n"
+                "class TestCalc(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(1 + 1, 2)\n"
+            ),
+        },
+    )
+    changed_calc = [_changed("tests/test_calc.py", FileSurface.TEST)]
+    assert pytest_adapter.detect(unit_with_helper, changed_calc) is False
+    assert unittest_adapter.detect(unit_with_helper, changed_calc) is True
+
+    # 5. SyntaxError fallback on bare test_*.py
+    syntax_bare = _write_tree(
+        tmp_path / "syntax_bare",
+        {
+            "tests/test_broken.py": "def test_ok():\n    x = (\n",
+        },
+    )
+    changed_broken = [_changed("tests/test_broken.py", FileSurface.TEST)]
+    assert pytest_adapter.detect(syntax_bare, changed_broken) is True
+    assert unittest_adapter.detect(syntax_bare, changed_broken) is False

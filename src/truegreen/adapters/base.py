@@ -15,6 +15,9 @@ from ..models import FailureKind, TestResult
 
 
 _BASE_DID_NOT_RAISE_RE = re.compile(r"\bDID NOT RAISE\b")
+_BASE_ESM_MISSING_EXPORT_RE = re.compile(
+    r"The requested module ['\"]([^'\"]+)['\"] does not provide an export named ['\"]([^'\"]+)['\"]"
+)
 _BASE_SYNTAX_RE = re.compile(
     r"\b(?:SyntaxError|IndentationError|TabError)\b"
     r"|syntax error:"
@@ -59,7 +62,8 @@ _BASE_MISSING_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(
-            r"TypeError:\s*(?:[A-Za-z_$][\w$]*\.)?([A-Za-z_$][\w$]*) is not a function"
+            r"(?:TypeError:[ \t]*|(?:^|\n)name:[ \t]*TypeError[ \t]*\r?\n(?:(?:code|error):[^\n]*\r?\n)*(?:error:[ \t]*)?)"
+            r"(?:[A-Za-z_$][\w$]*\.)?([A-Za-z_$][\w$]*) is not a function"
         ),
         "single",
     ),
@@ -260,12 +264,36 @@ def _base_child_env(env: Mapping[str, str], tmp_root: Path) -> dict[str, str]:
     return build_child_env(env, tmp_root, extra=extra)
 
 
+def _base_normalize_esm_module(mod: str, export_name: str) -> str:
+    raw = mod.strip()
+    if raw.startswith("file://") or raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":"):
+        clean = Path(raw.removeprefix("file://")).stem
+        return f"{clean}.{export_name}" if clean else export_name
+    if raw.startswith(("./", "../")):
+        clean = raw
+        while clean.startswith(("./", "../")):
+            clean = clean[2:] if clean.startswith("./") else clean[3:]
+        for ext in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"):
+            if clean.endswith(ext):
+                clean = clean[: -len(ext)]
+                break
+        clean = clean.strip("/")
+        return f"{clean}.{export_name}" if clean else export_name
+    return export_name
+
+
 def classify_failure_kind(text: str) -> tuple[FailureKind, Optional[str]]:
     if not text or not text.strip():
         return FailureKind.OTHER, None
 
     if _BASE_DID_NOT_RAISE_RE.search(text):
         return FailureKind.ASSERTION, None
+
+    esm_match = _BASE_ESM_MISSING_EXPORT_RE.search(text)
+    if esm_match:
+        return FailureKind.MISSING_SYMBOL, _base_normalize_esm_module(
+            esm_match.group(1), esm_match.group(2)
+        )
 
     if _BASE_SYNTAX_RE.search(text):
         return FailureKind.SYNTAX, None
