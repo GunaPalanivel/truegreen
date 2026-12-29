@@ -809,7 +809,13 @@ def prepare_cell2_tree(
         if dest_dir is not None
         else Path(tempfile.mkdtemp(dir=wt_head.parent, prefix="tg_c2_"))
     )
-    shutil.copytree(wt_head, wt_c2, symlinks=True, dirs_exist_ok=True)
+    shutil.copytree(
+        wt_head,
+        wt_c2,
+        symlinks=True,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc", "*.pyo"),
+    )
 
     # Remove all TEST-surface files and INTEGRITY runner configs from wt_c2
     for root, _, files in os.walk(wt_c2):
@@ -920,7 +926,13 @@ def prepare_cell3_tree(
         if dest_dir is not None
         else Path(tempfile.mkdtemp(dir=wt_head.parent, prefix="tg_c3_"))
     )
-    shutil.copytree(wt_base, wt_c3, symlinks=True, dirs_exist_ok=True)
+    shutil.copytree(
+        wt_base,
+        wt_c3,
+        symlinks=True,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc", "*.pyo"),
+    )
 
     for cf in changed_files:
         if cf.status == "D":

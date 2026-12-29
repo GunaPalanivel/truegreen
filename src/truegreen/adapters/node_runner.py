@@ -174,11 +174,12 @@ def parse_tap_v13(
     clean_text = _NODE_ANSI_RE.sub("", tap_text)
     lines = clean_text.splitlines()
 
-    # Each pending record holds (indent, suites, ok_flag, desc, status, yaml_dict)
-    raw_entries: list[tuple[int, list[str], bool, str, str, dict[str, str]]] = []
+    # Each pending record holds (indent, suites, ok_flag, desc, status, yaml_dict, preamble_comments)
+    raw_entries: list[tuple[int, list[str], bool, str, str, dict[str, str], list[str]]] = []
     # Stack items: [indent, label, has_children]
     suite_stack: list[list[Any]] = []
     parent_with_children: set[tuple[int, str]] = set()
+    pending_comments: list[str] = []
 
     idx = 0
     n = len(lines)
@@ -200,6 +201,12 @@ def parse_tap_v13(
                 suite_stack[-1][2] = True
                 parent_with_children.add((suite_stack[-1][0], suite_stack[-1][1]))
             suite_stack.append([indent, label, False])
+            continue
+
+        if stripped.startswith("#"):
+            body = stripped[1:].strip()
+            if body and not body.startswith(("tests ", "suites ", "pass ", "fail ", "cancelled ", "skipped ", "todo ", "duration_ms ")):
+                pending_comments.append(body)
             continue
 
         case_m = _NODE_TAP_CASE_RE.match(stripped)
@@ -245,12 +252,14 @@ def parse_tap_v13(
             parent_with_children.add((item[0], item[1]))
 
         parents = [str(item[1]) for item in suite_stack]
+        preamble = list(pending_comments) if is_not_ok else []
+        pending_comments.clear()
         raw_entries.append(
-            (indent, parents, not is_not_ok, desc, status, yaml_data)
+            (indent, parents, not is_not_ok, desc, status, yaml_data, preamble)
         )
 
     results: list[TestResult] = []
-    for indent, parents, _ok, desc, status, yaml_data in raw_entries:
+    for indent, parents, _ok, desc, status, yaml_data, preamble in raw_entries:
         failure_type = yaml_data.get("failureType", "").strip()
         if failure_type == "subtestsFailed" or (indent, desc) in parent_with_children:
             continue
@@ -292,6 +301,12 @@ def parse_tap_v13(
         sym: Optional[str] = None
         if status == "failed":
             fk, sym = classify_failure_kind(msg)
+            if fk == FailureKind.OTHER and preamble:
+                enriched = "\n".join(preamble) + ("\n" + msg if msg else "")
+                cand_fk, cand_sym = classify_failure_kind(enriched)
+                if cand_fk != FailureKind.OTHER:
+                    fk, sym = cand_fk, cand_sym
+                    msg = enriched
 
         results.append(
             TestResult(

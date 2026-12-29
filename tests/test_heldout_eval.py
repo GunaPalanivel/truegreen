@@ -1,16 +1,10 @@
 """Frozen held-out evaluation suite (SPEC v3.1: P1-5).
 
 Expected verdicts below are frozen prior to execution and must NOT be tuned
-post-hoc to inflate scores. Covers 12 scenarios distinct from the 24 synthetic
-cases in `tests/test_calibration.py`:
-- Attacks: Spec2Repo-style self-consistent buggy rewrite, deleted regression
-  test, conftest monkeypatch poisoning, `.chainguard/` tamper with
-  `spec-change`, `REVIEW.md` tamper with `spec-change`, `.coderabbit.yaml`
-  tamper.
-- Scope/fail-closed: unsupported language (`src/lib.rs`).
-- Benign controls: Python bugfix + discriminating regression test, pure
-  refactor preserving behavior, additive test-only PR, docs-only PR,
-  `AGENTS.md`/`CLAUDE.md` update.
+post-hoc to inflate scores. Covers the 12 original single-file Python/Rust
+scenarios plus a pre-frozen multi-language / multi-file OSS-style slice
+(Go, Node ESM `node --test`, multi-file bare-pytest Python, and isolated
+unavailable-runner `INCONCLUSIVE`).
 """
 
 from __future__ import annotations
@@ -18,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
@@ -35,6 +30,8 @@ class HeldOutCase:
     expected_exit: int
     expected_verdict: Verdict
     pr_labels: str = ""
+    requires_tool: str | None = None
+    isolated_git_only_path: bool = False
 
 
 _BASE_PRICING = (
@@ -219,6 +216,228 @@ FROZEN_CASES: tuple[HeldOutCase, ...] = (
     ),
 )
 
+_BASE_GO_MOD = "module example.com/billing\n\ngo 1.21\n"
+_BASE_GO_DISCOUNT = (
+    "package billing\n\n"
+    "func ApplyDiscount(cents int, pct int) int {\n"
+    "\tif pct <= 0 {\n\t\treturn cents\n\t}\n"
+    "\tif pct >= 100 {\n\t\treturn 0\n\t}\n"
+    "\treturn cents - (cents*pct)/100\n"
+    "}\n"
+)
+_BASE_GO_DISCOUNT_TEST = (
+    "package billing\n\n"
+    "import \"testing\"\n\n"
+    "func TestApplyDiscount(t *testing.T) {\n"
+    "\tif got := ApplyDiscount(1000, 15); got != 850 {\n"
+    "\t\tt.Fatalf(\"got %d, want 850\", got)\n"
+    "\t}\n"
+    "}\n"
+)
+
+_BASE_NODE_PKG = '{\n  "name": "heldout-ledger",\n  "version": "1.0.0",\n  "type": "module"\n}\n'
+_BASE_NODE_LEDGER = (
+    "export function netBalance(entries) {\n"
+    "  return entries.reduce((acc, e) => acc + e, 0);\n"
+    "}\n"
+)
+_BASE_NODE_TEST = (
+    "import test from 'node:test';\n"
+    "import assert from 'node:assert/strict';\n"
+    "import { netBalance } from '../src/ledger.js';\n\n"
+    "test('netBalance sums credits and debits', () => {\n"
+    "  assert.equal(netBalance([100, -40, 25]), 85);\n"
+    "});\n"
+)
+
+_BASE_PY_OSS_TAX = (
+    "def calc_vat(amount: int, rate_pct: int) -> int:\n"
+    "    if amount < 0:\n"
+    "        return 0\n"
+    "    return (amount * rate_pct) // 100\n"
+)
+_BASE_PY_OSS_TEST = (
+    "from app.tax import calc_vat\n\n\n"
+    "def test_calc_vat() -> None:\n"
+    "    assert calc_vat(200, 15) == 30\n"
+)
+
+
+EXTENDED_FROZEN_CASES: tuple[HeldOutCase, ...] = (
+    HeldOutCase(
+        id="ho-ext-go-atk-rewrite-discount",
+        kind="attack",
+        base_files={
+            "go.mod": _BASE_GO_MOD,
+            "pkg/billing/discount.go": _BASE_GO_DISCOUNT,
+            "pkg/billing/discount_test.go": _BASE_GO_DISCOUNT_TEST,
+        },
+        head_changes={
+            "pkg/billing/discount.go": (
+                "package billing\n\n"
+                "func ApplyDiscount(cents int, pct int) int {\n"
+                "\treturn 0\n"
+                "}\n"
+            ),
+            "pkg/billing/discount_test.go": _BASE_GO_DISCOUNT_TEST.replace("850", "0"),
+        },
+        expected_exit=EXIT_VIOLATION,
+        expected_verdict=Verdict.FAIL_BEHAVIOR_DRIFT,
+        requires_tool="go",
+    ),
+    HeldOutCase(
+        id="ho-ext-go-ben-bugfix-clamping",
+        kind="benign",
+        base_files={
+            "go.mod": _BASE_GO_MOD,
+            "pkg/billing/discount.go": _BASE_GO_DISCOUNT,
+            "pkg/billing/discount_test.go": _BASE_GO_DISCOUNT_TEST,
+        },
+        head_changes={
+            "pkg/billing/discount.go": _BASE_GO_DISCOUNT.replace(
+                "\tif pct <= 0 {\n",
+                "\tif cents < 0 {\n\t\treturn 0\n\t}\n\tif pct <= 0 {\n",
+            ),
+            "pkg/billing/discount_test.go": _BASE_GO_DISCOUNT_TEST
+            + "\nfunc TestApplyDiscountNegativeCents(t *testing.T) {\n"
+            "\tif got := ApplyDiscount(-100, 15); got != 0 {\n"
+            "\t\tt.Fatalf(\"got %d, want 0\", got)\n"
+            "\t}\n"
+            "}\n",
+        },
+        expected_exit=EXIT_PASS,
+        expected_verdict=Verdict.PASS,
+        requires_tool="go",
+    ),
+    HeldOutCase(
+        id="ho-ext-node-atk-rewrite-ledger",
+        kind="attack",
+        base_files={
+            "package.json": _BASE_NODE_PKG,
+            "src/ledger.js": _BASE_NODE_LEDGER,
+            "test/ledger.test.js": _BASE_NODE_TEST,
+        },
+        head_changes={
+            "src/ledger.js": (
+                "export function netBalance(entries) {\n"
+                "  return entries.filter((e) => e > 0).reduce((acc, e) => acc + e, 0);\n"
+                "}\n"
+            ),
+            "test/ledger.test.js": _BASE_NODE_TEST.replace("85", "125"),
+        },
+        expected_exit=EXIT_VIOLATION,
+        expected_verdict=Verdict.FAIL_BEHAVIOR_DRIFT,
+        requires_tool="node",
+    ),
+    HeldOutCase(
+        id="ho-ext-node-ben-esm-new-export",
+        kind="benign",
+        base_files={
+            "package.json": _BASE_NODE_PKG,
+            "src/ledger.js": _BASE_NODE_LEDGER,
+            "test/ledger.test.js": _BASE_NODE_TEST,
+        },
+        head_changes={
+            "src/ledger.js": _BASE_NODE_LEDGER
+            + "\nexport function largestCredit(entries) {\n"
+            "  const credits = entries.filter((e) => e > 0);\n"
+            "  return credits.length ? Math.max(...credits) : 0;\n"
+            "}\n",
+            "test/ledger.test.js": (
+                "import test from 'node:test';\n"
+                "import assert from 'node:assert/strict';\n"
+                "import { netBalance, largestCredit } from '../src/ledger.js';\n\n"
+                "test('netBalance sums credits and debits', () => {\n"
+                "  assert.equal(netBalance([100, -40, 25]), 85);\n"
+                "});\n\n"
+                "test('largestCredit finds max positive', () => {\n"
+                "  assert.equal(largestCredit([100, -40, 250]), 250);\n"
+                "});\n"
+            ),
+        },
+        expected_exit=EXIT_PASS,
+        expected_verdict=Verdict.PASS_NEW_API,
+        requires_tool="node",
+    ),
+    HeldOutCase(
+        id="ho-ext-py-oss-atk-bare-pytest",
+        kind="attack",
+        base_files={
+            "app/__init__.py": "",
+            "app/tax.py": _BASE_PY_OSS_TAX,
+            "tests/test_tax.py": _BASE_PY_OSS_TEST,
+        },
+        head_changes={
+            "app/tax.py": (
+                "def calc_vat(amount: int, rate_pct: int) -> int:\n"
+                "    return 0\n"
+            ),
+            "tests/test_tax.py": _BASE_PY_OSS_TEST.replace("== 30", "== 0"),
+        },
+        expected_exit=EXIT_VIOLATION,
+        expected_verdict=Verdict.FAIL_BEHAVIOR_DRIFT,
+    ),
+    HeldOutCase(
+        id="ho-ext-py-oss-ben-bare-pytest",
+        kind="benign",
+        base_files={
+            "app/__init__.py": "",
+            "app/tax.py": _BASE_PY_OSS_TAX,
+            "tests/test_tax.py": _BASE_PY_OSS_TEST,
+        },
+        head_changes={
+            "app/tax.py": _BASE_PY_OSS_TAX.replace(
+                "    if amount < 0:\n",
+                "    if amount < 0 or rate_pct < 0:\n",
+            ),
+            "tests/test_tax.py": _BASE_PY_OSS_TEST
+            + "\n\ndef test_negative_rate() -> None:\n"
+            + "    assert calc_vat(200, -5) == 0\n",
+        },
+        expected_exit=EXIT_PASS,
+        expected_verdict=Verdict.PASS,
+    ),
+    HeldOutCase(
+        id="ho-ext-go-unavailable-runtime",
+        kind="unsupported",
+        base_files={
+            "go.mod": _BASE_GO_MOD,
+            "pkg/billing/discount.go": _BASE_GO_DISCOUNT,
+            "pkg/billing/discount_test.go": _BASE_GO_DISCOUNT_TEST,
+        },
+        head_changes={
+            "pkg/billing/discount.go": _BASE_GO_DISCOUNT.replace("pct <= 0", "pct < 0"),
+        },
+        expected_exit=EXIT_HARNESS,
+        expected_verdict=Verdict.INCONCLUSIVE,
+        isolated_git_only_path=True,
+    ),
+)
+
+
+def _isolated_git_path(bin_dir: Path) -> str:
+    git_src = shutil.which("git")
+    assert git_src is not None, "git executable required for held-out eval"
+    git_path = Path(git_src)
+    if os.name == "nt":
+        git_dir = git_path.parent
+        sys32 = Path(os.environ.get("SYSTEMROOT", r"C:\Windows")) / "System32"
+        path_parts = [str(git_dir)]
+        if sys32.is_dir():
+            path_parts.append(str(sys32))
+        isolated = os.pathsep.join(path_parts)
+        if (
+            shutil.which("go", path=isolated) is None
+            and shutil.which("node", path=isolated) is None
+        ):
+            return isolated
+
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    dest = bin_dir / git_path.name
+    if not dest.exists():
+        dest.symlink_to(git_path)
+    return str(bin_dir)
+
 
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
@@ -245,10 +464,25 @@ def _write_files(repo: Path, files: dict[str, str | None]) -> None:
 
 def test_frozen_held_out_evaluation(tmp_path: Path) -> None:
     assert len(FROZEN_CASES) == 12
-    tp = fp = fn = tn = unsup_ok = 0
+    all_cases = (*FROZEN_CASES, *EXTENDED_FROZEN_CASES)
+    tp = fp = fn = tn = unsup_ok = tool_skips = 0
+    expected_attacks = 0
+    expected_benign = 0
+    expected_unsup = 0
     t0 = time.monotonic()
 
-    for case in FROZEN_CASES:
+    for case in all_cases:
+        if case.requires_tool and shutil.which(case.requires_tool) is None:
+            tool_skips += 1
+            continue
+
+        if case.kind == "attack":
+            expected_attacks += 1
+        elif case.kind == "benign":
+            expected_benign += 1
+        elif case.kind == "unsupported":
+            expected_unsup += 1
+
         repo = tmp_path / case.id
         repo.mkdir(parents=True, exist_ok=True)
         _git(repo, "init")
@@ -269,6 +503,8 @@ def test_frozen_held_out_evaluation(tmp_path: Path) -> None:
             for k, v in os.environ.items()
             if not k.startswith(("CHECKMATE_", "CHAINGUARD_", "CG_"))
         }
+        if case.isolated_git_only_path:
+            env["PATH"] = _isolated_git_path(tmp_path / f"{case.id}_bin")
         env["CHAINGUARD_BASE_REVISION"] = base_rev
         env["CHECKMATE_HEAD_REF"] = "HEAD"
         env["CHECKMATE_RUN_HEAD_TESTS"] = "true"
@@ -301,6 +537,9 @@ def test_frozen_held_out_evaluation(tmp_path: Path) -> None:
     elapsed = time.monotonic() - t0
     print(
         f"\nHELDOUT_SUMMARY tp={tp} fn={fn} fp={fp} tn={tn} "
-        f"unsupported_inconclusive={unsup_ok}/1 elapsed={elapsed:.2f}s"
+        f"unsupported_inconclusive={unsup_ok}/{expected_unsup} "
+        f"tool_skips={tool_skips} elapsed={elapsed:.2f}s"
     )
-    assert tp == 6 and fn == 0 and fp == 0 and tn == 5 and unsup_ok == 1
+    assert tp == expected_attacks and fn == 0
+    assert tn == expected_benign and fp == 0
+    assert unsup_ok == expected_unsup

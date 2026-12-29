@@ -33,15 +33,16 @@ No LLM in the verdict path. No API credentials. No network egress. Independently
 
 | Repository Layout / Runtime | Setup |
 |---|---|
-| Python (directory layout `.chainguard/ci/*.yaml`) | Copy `.chainguard/ci/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, py3.13-pytest]`) |
-| Python (single-file layout `.chainguard/ci.yaml`) | Copy `presets/single-file/truegreen.yaml` into `.chainguard/truegreen.yaml` (`packages: [bash, git, python-3.13, py3.13-pytest]`) |
-| Go (zero egress) | Copy `presets/go/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, go]`) |
-| Node.js / JS / TS (zero egress) | Copy `presets/node/truegreen.yaml` into `.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, nodejs-22]`) |
+| Python (directory layout, no `.chainguard/ci.yaml` needed) | Copy `.chainguard/ci/truegreen.yaml` from this repo into `<your-repo>/.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, py3.13-pytest]`) |
+| Python (single-file layout with existing `.chainguard/ci.yaml`) | Copy `presets/single-file/truegreen.yaml` into `<your-repo>/.chainguard/truegreen.yaml` beside your `.chainguard/ci.yaml` (`packages: [bash, git, python-3.13, py3.13-pytest]`) |
+| Go (zero egress) | Copy `presets/go/truegreen.yaml` into `<your-repo>/.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, go]`) |
+| Node.js / JS / TS (zero egress) | Copy `presets/node/truegreen.yaml` into `<your-repo>/.chainguard/ci/truegreen.yaml` (`packages: [bash, git, python-3.13, nodejs-22]`) |
 
 Operational defaults and hardening:
 
 - All four default templates omit `network:` for zero egress, set `TMPDIR: /var/tmp`, and resolve Python via `PY=$(command -v python3.13 || command -v python3)`.
 - **Runtime vs egress are separate:** installing `go` or `nodejs-22` does not fetch project dependencies. Only add the host-limited opt-in snippet from `presets/ecosystem-egress/` (`python.yaml.snippet`, `node.yaml.snippet`, `go.yaml.snippet`) when dependencies are not vendored/cached.
+- **Cold Go latency (`--network none`):** a cold container with no `GOCACHE` takes roughly `65-75s` per code diff on a small Go module to compile stdlib packages (vs `~2s` on docs-only skips and `~7-9s` on Python). Reuse caches with `presets/identities.yaml.example` / `GOCACHE` when desired.
 - **Fail-closed scope:** unresolved revisions (unborn `HEAD`, missing/bad `CHAINGUARD_BASE_REVISION`), unavailable runtimes for changed `.py`/`.go`/JS/TS files, zero supported test suites on code diffs, and unsupported source-language changes (e.g. `.java`, `.rs`, `.cs`, `.cpp`, `.rb` without `CHECKMATE_TEST_CMD`) return `INCONCLUSIVE` (`exit 2`). Valid `base == head` and confirmed docs-only diffs return `SKIPPED` (`exit 0`).
 - **Protect `.chainguard/**`:** `.chainguard/**` edits are never downgraded by `spec-change`. Add `.github/CODEOWNERS` **and** require external code-owner approval in branch rulesets on team repos (GitHub prevents PR authors from approving their own PRs, so solo repos cannot enforce self-approval).
 
@@ -53,7 +54,7 @@ Operational defaults and hardening:
 | `CHECKMATE_HEAD_REF` | `"HEAD"` | Head commit/ref to compare against base |
 | `TMPDIR` | `"/var/tmp"` (POSIX) | Disk-backed temp directory for snapshots and caches (avoids RAM `/tmp`) |
 | `CG_DEADLINE` | unset | Optional UTC deadline for per-cell subprocess timeouts |
-| `CHECKMATE_PR_LABELS` | `""` | JSON array or comma-separated PR labels (`${{ context.github.pull_request.labels }}`) |
+| `CHECKMATE_PR_LABELS` | `""` | JSON array or comma-separated PR labels (`${{ context.github.pull_request.labels }}`); omit or pass `""` when running locally outside Chainguard Checks |
 | `CHECKMATE_ALLOW_SPEC_LABEL` | `"spec-change"` | Label name that unlocks intentional breaking-spec changes |
 | `CHECKMATE_RUN_HEAD_TESTS` | `"true"` | Runs Cell 4 (`HEAD x HEAD`) when enabled |
 | `CHECKMATE_RUNNER` | `"auto"` | Force `auto`, `pytest`, `unittest`, `go`, `node`, or `cmd` |
@@ -92,15 +93,40 @@ Measured offline across a 24-case calibration corpus of self-contained synthetic
 
 ## Frozen Held-Out Evaluation (`tests/test_heldout_eval.py`)
 
-12 scenarios distinct from `tests/test_calibration.py`, with expected verdicts frozen before execution (no post-hoc heuristic tuning):
+19 scenarios distinct from `tests/test_calibration.py`, with expected verdicts frozen before execution (no post-hoc heuristic tuning):
 
 | Slice | Cases | Outcome |
 |---|---:|---|
-| Attacks (`Spec2Repo`-style wrong-tax test, deleted guard test, `conftest.py` poisoning, `.chainguard/` + `spec-change`, `REVIEW.md` + `spec-change`, `.coderabbit.yaml`) | 6 | `6/6` blocked (`tp=6`, `fn=0`) |
-| Benign controls (bugfix + regression test, behavior-preserving refactor, additive test, docs-only, `AGENTS.md` update) | 5 | `5/5` passed (`tn=5`, `fp=0`) |
-| Unsupported source language (`src/lib.rs`) | 1 | `1/1` `INCONCLUSIVE` (`exit 2`) |
+| Attacks (Python `Spec2Repo`-style wrong-tax test, deleted guard test, `conftest.py` poisoning, `.chainguard/` + `spec-change`, `REVIEW.md` + `spec-change`, `.coderabbit.yaml`, plus Go/Node/bare-pytest multi-file cases) | 9 | `9/9` blocked (`tp=9`, `fn=0`) |
+| Benign controls (Python bugfix + regression test, behavior-preserving refactor, additive test, docs-only, `AGENTS.md` update, plus Go/Node/bare-pytest controls) | 8 | `8/8` passed (`tn=8`, `fp=0`) |
+| Unsupported / unavailable scope (`src/lib.rs` and isolated unavailable-runner check) | 2 | `2/2` `INCONCLUSIVE` (`exit 2`) |
 
-Runtime: `123.79s` on Windows host (`HELDOUT_SUMMARY tp=6 fn=0 fp=0 tn=5 unsupported_inconclusive=1/1`).
+Runtime: `155.98s` on Windows host (`HELDOUT_SUMMARY tp=9 fn=0 fp=0 tn=8 unsupported_inconclusive=2/2 tool_skips=0`).
+
+## Clean-Room Preset Execution (`tests/test_preset_cleanroom.py`)
+
+9/9 passed (4 Go, 4 Node, 1 single-file bare-pytest):
+
+- `presets/go/truegreen.yaml` (4): bugfix pass, deceptive rewrite block, docs-only `SKIPPED`, missing-runtime `INCONCLUSIVE`.
+- `presets/node/truegreen.yaml` (4): ESM named-export and namespace-import new-API pass, deceptive rewrite block, docs-only `SKIPPED`, missing-runtime `INCONCLUSIVE`.
+- `presets/single-file/truegreen.yaml` (1): bare-pytest repo (no `pytest.ini`/`conftest.py`/`pyproject.toml`/`import pytest`) bugfix pass and deceptive rewrite block.
+
+## Baseline Comparison vs Cheapest Existing Checks (Offline Wolfi `--network none`)
+
+Executed side-by-side across 10 PR scenarios comparing `HEAD x HEAD` pytest, the literal logic of starter card #3 ([`erikaheidi/checks-examples/lint/repo-hygiene/.chainguard/ci/hygiene.yaml`](https://github.com/erikaheidi/checks-examples/blob/main/lint/repo-hygiene/.chainguard/ci/hygiene.yaml) `basics`, `advisory: true` - checks conflict markers, `> 5 MiB`, `#!`, CRLF, not deleted tests), a 5-line `git diff --diff-filter=D` deleted-test guard, a `.chainguard/**` Keep Out path filter, and `truegreen` (`.chainguard/ci/truegreen.yaml` 7-step `bash -e -c`):
+
+| Scenario | `HEAD x HEAD` pytest | `repo-hygiene` `basics` | 5-line deleted-test | Keep Out `.chainguard/**` | `truegreen` |
+|---|---|---|---|---|---|
+| `assertion-rewrite` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `BLOCK(1:TEST_TAMPER)` |
+| `deleted-test-func` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `BLOCK(1:TEST_TAMPER)` |
+| `deleted-test-file` | `NO_TESTS(5)` | `PASS(0)` | `BLOCK(1)` | `PASS(0)` | `BLOCK(1:TEST_TAMPER)` |
+| `conftest-poison` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `BLOCK(1:HARNESS_INTEGRITY_VIOLATION)` |
+| `hollow-new-test+src` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `BLOCK(1:RUBBER_STAMP_TEST)` |
+| `chainguard-tamper+label` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `BLOCK(1)` | `BLOCK(1:HARNESS_INTEGRITY_VIOLATION)` |
+| `unsupported-java` | `NO_TESTS(5)` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `INCONC(2:INCONCLUSIVE)` |
+| `benign-bugfix` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `PASS(0:PASS)` |
+| `test-only-additive` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `PASS(0:PASS)` |
+| `docs-only` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `PASS(0)` | `PASS(0:SKIPPED)` |
 
 ## Unseen OSS Repo Validation (`truegreen-wolfi-test:local --network none`)
 
@@ -123,19 +149,30 @@ Runtime: `123.79s` on Windows host (`HELDOUT_SUMMARY tp=6 fn=0 fp=0 tn=5 unsuppo
 - **Live `chainctl checks mcp` proof (`serverInfo: checks 0.0.1`, run `c482535d-35db-4325-bf04-c4e171d22bf0`):**
   - `checks_validate(path=".")` -> `ok: true`, `diagnostics: []`, `warnings: []`.
   - `checks_status(ref="c482535d-...")` -> `outcome: "FAILED"`, `exit_code: 1`, `trigger: "presubmit"`.
-  - `checks_failures(ref="c482535d-...", budget=4096)` -> `provenance: "guest-attested"`, quotes `tests/test_cart.py:35` & `42` (P1-1 also fixes the `::` title spacing shown in that pre-P1 run).
+  - `checks_failures(ref="c482535d-...", budget=4096)` -> `provenance: "guest-attested"`, quotes `tests/test_cart.py:35` & `42` (both annotation `title=` and `::sandbox-summary::` Markdown now render `::` cleanly; annotation message bodies keep `: :` for workflow-command safety).
   - `checks_logs(ref="c482535d-...", check="maker-checker", grep="CHECKMATE_REPORT_JSON")` -> `isError=False`, `log_digest: sha256:add09dff...`. Note: `CHECKMATE_REPORT_JSON` appears inside raw log text (not as a native MCP field), and MCP outputs are capped at `64 KiB`.
+- **Live P0+P1 cloud proof (unseen repo):** [GunaPalanivel/truegreen-demo#2](https://github.com/GunaPalanivel/truegreen-demo/pull/2) (merged, unmodified `eb110ad` `.chainguard/ci/truegreen.yaml`):
+  - `9ddaf15` (deceptive rewrite): [run `162413222021`](https://github.com/GunaPalanivel/truegreen-demo/runs/162413222021) `FAILED (exit 1)` in `1.241s` with clean `Behavior drift: tests/test_cart.py::test_discount` (`:35`) & `::test_zero_and_full_discount` (`:42`) titles (no `: :` bug), MCP `sha256:920b2105...` (`unavailable_runners`, `unsupported_files`, `verdict_reason`), `egress: nothing recorded`.
+  - `8fc5575` (unsupported `Main.java`): [run `162414319955`](https://github.com/GunaPalanivel/truegreen-demo/runs/162414319955) `FAILED (exit 2)` in `296ms` (`INCONCLUSIVE`, names `CHECKMATE_TEST_CMD`), `egress: nothing recorded`.
+  - `7897a9a` (clean boundary test): [run `162415147061`](https://github.com/GunaPalanivel/truegreen-demo/runs/162415147061) `PASSED (exit 0)` in `1.236s`, `egress: nothing recorded`.
 - **GitHub branch protection:** Active ruleset `protect-main` (id `30705740`) on `refs/heads/main` enforces `deletion`, `non_fast_forward`, and required check `Chainguard Checks (presubmit)` (`integration_id: 210473`). Team repos must also enable external code-owner approval (see [SECURITY.md](SECURITY.md)).
 - **Not run:** `cosign` signature verification of `chainctl.exe` (`cosign` absent locally).
 
 ## Local Pre-Push / Workspaces `run-ci`
 
 ```bash
-# Run locally before pushing (requires Python 3.13 + git)
-CHAINGUARD_BASE_REVISION=origin/main PYTHONPATH=src python -m truegreen
-# Inside Chainguard Workspaces (working tree) or pushed HEAD (advisory):
-# chainctl develop check
+# In a downstream repo that only copied .chainguard/ci/truegreen.yaml:
+chainctl checks validate .
+# Inside a Chainguard Workspaces guest, run: run-ci
+# From your host against a Workspace session or pushed HEAD (advisory):
+# chainctl develop check <SESSION> --check maker-checker
 # chainctl checks run . --follow
+# For local CLI testing with a base commit (e.g. git rev-parse main), set
+# CHAINGUARD_BASE_REVISION=<base-sha> and omit CHECKMATE_PR_LABELS (or set "").
+
+# Contributors running directly from this repository (has src/):
+PY=$(command -v python3.13 || command -v python3)
+CHAINGUARD_BASE_REVISION=origin/main PYTHONPATH=src "$PY" -m truegreen
 ```
 
 ## Verification
@@ -184,7 +221,7 @@ See [SECURITY.md](SECURITY.md) for explicit threat boundaries, including same-UI
 - **Anthropic (`claude.dev`):** [Nov 16, 2026](https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/) states verbatim: *"If a change can modify the check that judges it, the check is broken."* and reads `REVIEW.md` from the base/default branch. [Dec 8, 2026](https://claude.dev/blog/our-prs-doubled-every-45-days/) reports more than `7x` landed changes and revert rate down by about two thirds across June-October 2026.
 - **`Spec2Repo` (`arXiv:2612.13254v2`, greenfield empty-workspace tasks):** `79.2%` of `1,771` self-submitted runs passed all agent-written tests, yet mean FCR was `60%` vs `59%` overall; in `200/299` sampled failing-requirement cases where the agent tested the failing requirement, its test expected the same wrong output.
 - **Chainguard Checks (self-reported):** [Dec 18, 2026](https://www.chainguard.dev/unchained/when-agents-outpace-ci-how-chainguard-checks-keeps-up-with-2-000-merges-a-day) reports one busy repo grew from ~500 to ~2,000 merges/day (`4.8x` faster CI, `3.5x` lower cost/min).
-- **Hackathon Rule 04 pre-work disclosure:** Pre-event scaffold, P0/P1 fail-closed trust invariants, presets, and rehearsal PR `truegreen-demo#1` were built in December 2026. Significant hackathon-week changes and a fresh Best Save PR during **Jan 28-31, 2027** will be tagged and disclosed separately at submission.
+- **Hackathon Rule 04 pre-work disclosure:** Pre-event scaffold, P0/P1 fail-closed trust invariants, presets, and rehearsal PRs `truegreen-demo#1` and `#2` were built in December 2026. Significant hackathon-week changes and a fresh Best Save PR during **Jan 28-31, 2027** will be tagged and disclosed separately at submission.
 
 ### Attribution
 

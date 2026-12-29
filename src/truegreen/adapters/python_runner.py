@@ -30,6 +30,12 @@ _PY_IGNORED_DIRS = frozenset(
 _PY_IMPORT_PYTEST_RE = re.compile(
     r"^\s*(?:import\s+pytest\b|from\s+pytest(?:\.|\s+import\b))"
 )
+_PY_UNITTEST_CLASS_RE = re.compile(
+    r"^\s*class\s+\w+\s*\([^)]*\b(?:TestCase|IsolatedAsyncioTestCase)\b"
+)
+_PY_BARE_DEF_RE = re.compile(r"^(?:async\s+)?def\s+test_\w+\s*\(")
+_PY_BARE_CLASS_RE = re.compile(r"^class\s+Test\w+\b")
+_PY_INDENTED_DEF_RE = re.compile(r"^\s+(?:async\s+)?def\s+test_\w+\s*\(")
 
 _PY_UNITTEST_SCRIPT = r"""
 import inspect
@@ -316,6 +322,111 @@ def _py_source_imports_pytest(path: Path) -> bool:
     return False
 
 
+def _py_is_unittest_runner_module(mod: str) -> bool:
+    if mod == "unittest":
+        return True
+    return (
+        mod.startswith("unittest.")
+        and mod != "unittest.mock"
+        and not mod.startswith("unittest.mock.")
+    )
+
+
+def _py_base_is_testcase(base: ast.expr) -> bool:
+    if isinstance(base, ast.Name):
+        return base.id in {"TestCase", "IsolatedAsyncioTestCase"}
+    if isinstance(base, ast.Attribute):
+        return base.attr in {"TestCase", "IsolatedAsyncioTestCase"}
+    return False
+
+
+def _py_text_uses_unittest(text: str) -> bool:
+    for line in text.splitlines():
+        if _PY_UNITTEST_CLASS_RE.match(line):
+            return True
+        imp_match = re.match(r"^\s*import\s+(.+)", line)
+        if imp_match:
+            for part in imp_match.group(1).split("#", 1)[0].split(","):
+                tokens = part.strip().split()
+                if tokens and _py_is_unittest_runner_module(tokens[0]):
+                    return True
+            continue
+        from_match = re.match(r"^\s*from\s+([A-Za-z_][\w.]*)\s+import\s+(.+)", line)
+        if from_match:
+            mod = from_match.group(1)
+            if mod == "unittest":
+                names_part = from_match.group(2).split("#", 1)[0]
+                for part in names_part.split(","):
+                    cleaned = part.strip().lstrip("(").rstrip(")")
+                    if not cleaned:
+                        continue
+                    name = cleaned.split()[0]
+                    if name != "mock":
+                        return True
+            elif _py_is_unittest_runner_module(mod):
+                return True
+    return False
+
+
+def _py_source_uses_unittest(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return _py_text_uses_unittest(text)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if _py_is_unittest_runner_module(alias.name):
+                    return True
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "unittest":
+                if any(alias.name != "mock" for alias in node.names):
+                    return True
+            elif _py_is_unittest_runner_module(mod):
+                return True
+        elif isinstance(node, ast.ClassDef):
+            if any(_py_base_is_testcase(base) for base in node.bases):
+                return True
+    return False
+
+
+def _py_source_has_bare_pytest(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        if _py_text_uses_unittest(text):
+            return False
+        lines = text.splitlines()
+        if any(_PY_BARE_DEF_RE.match(line) for line in lines):
+            return True
+        has_test_class = any(_PY_BARE_CLASS_RE.match(line) for line in lines)
+        has_indented_test_def = any(_PY_INDENTED_DEF_RE.match(line) for line in lines)
+        return has_test_class and has_indented_test_def
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                return True
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            if any(_py_base_is_testcase(base) for base in node.bases):
+                continue
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if item.name.startswith("test_"):
+                        return True
+    return False
+
+
 def has_pytest_indicators(wt_dir: Path) -> bool:
     if not wt_dir.is_dir():
         return False
@@ -339,7 +450,15 @@ def has_pytest_indicators(wt_dir: Path) -> bool:
     for tf in test_files:
         if _py_source_imports_pytest(tf):
             return True
-    return False
+
+    named_test_files = [
+        tf
+        for tf in test_files
+        if tf.name.startswith("test_") or tf.name.endswith("_test.py")
+    ]
+    if any(_py_source_uses_unittest(tf) for tf in named_test_files):
+        return False
+    return any(_py_source_has_bare_pytest(tf) for tf in named_test_files)
 
 
 def _py_has_python_tests(wt_dir: Path, changed_files: list[ChangedFile]) -> bool:
