@@ -35,6 +35,10 @@ The Python presets include Python 3.13 and pytest. The Go preset adds Go and the
 | 3 | New or changed tests run against base code to see whether they distinguish the change. |
 | 4 | Candidate code and candidate tests run together. The integrity check also inspects changes to protected files. |
 
+If an original Python test fails on the candidate and the PR weakens that same test, TrueGreen blocks the change and skips Cell 3. This keeps a hanging replacement test from hiding the failure. An approved contract change still runs Cell 3.
+
+When a Python test file splits, TrueGreen compares assertions in uniquely named tests across removed and added files. A warning shows a removed assertion and its possible replacement. The original test ID still counts as missing. See the [Click replay](VERIFICATION.md#click-replay) for examples and limits.
+
 Exit `0` means pass or skip. Read the verdict to tell them apart. Equal revisions and confirmed docs-only diffs can skip. Exit `1` means a policy or behavior finding. Exit `2` means an inconclusive result or a harness error. The output includes a check summary, file annotations when available, and a `CHECKMATE_REPORT_JSON` line in the log.
 
 When both revisions resolve, TrueGreen pins their commit IDs before diffing or running tests. The report uses those IDs even if a branch moves during the run.

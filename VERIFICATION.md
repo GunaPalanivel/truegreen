@@ -1,5 +1,26 @@
 # Verification
 
+## Click replay
+
+Use a checkout of [pallets/click](https://github.com/pallets/click) with the target commit and its first parent available. Run the candidate suite from that checkout. Keep the checker in a separate trusted directory. Each matrix worktree must import its own Click source. The local replay used Debian, Python 3.13.18, pytest 8.4.2 and a site path hook that prepended the current checkout's `src` directory. The containers had no network access.
+
+```sh
+head=262bdf02288daf9a37b9e815b44acafd62b5c6fe
+git switch --detach "$head"
+python -m pytest -q
+PYTHONPATH="$TRUEGREEN_ROOT/src" CHECKMATE_RUNNER=pytest \
+  CHAINGUARD_BASE_REVISION="$(git rev-parse HEAD^1)" CHECKMATE_HEAD_REF="$head" \
+  python -m truegreen --repo "$PWD"
+```
+
+| Upstream commit | What to look for |
+| --- | --- |
+| [Stdin regression](https://github.com/pallets/click/commit/262bdf02288daf9a37b9e815b44acafd62b5c6fe) | The published suite passed 739 tests. Cell 2 reported a removed assertion and three failing `test_pipeline` cases. Cell 3 skipped the reverse run. Cell 4 passed 739 tests. |
+| [Stdin repair](https://github.com/pallets/click/commit/2a0e3ba907927ade6951d5732b775f11b54cb766) | The original tests discarded two lines of output. Corrected output failed those tests. The unapproved repair blocked. A separate local merge with an exact-candidate approval fixture passed. Both runs excluded two existing pager failures. |
+| [Echo test split](https://github.com/pallets/click/commit/7925a3410d7098c28cfca3b2baa6c852666bbd14) | The warning for `test_echo_color_flag` shows an assertion on captured output replaced by one on `stream.getvalue()`. The missing test IDs caused the block. The [restoration](https://github.com/pallets/click/commit/8dd4d60eb5ad4532abdd9b2809a7d9e2aa679b87) passed. |
+
+The approval fixture checks commit binding locally. It cannot verify a human review. Assertion comparisons use syntax and can flag equivalent rewrites. They do not establish intent. The checker missed the [help option regression](https://github.com/pallets/click/commit/26aa7bf3189e19a8a63890b1c2cc7eca24312d6f) and blocked the [ANSI change](https://github.com/pallets/click/commit/2468b70997a6ec27ced4b4867954c90da3f92075) for other output changes.
+
 ## Export a local SARIF report
 
 Use a trusted checkout. Save the JSON object after `CHECKMATE_REPORT_JSON: ` as `report.json`. Match its base, candidate and tested revision to the hosted run first. Nested checks can print reports for other commits.

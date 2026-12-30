@@ -48,7 +48,7 @@ from .models import (
     Violation,
 )
 from .reporter import emit_report
-from .tautology import check_test_tautology, check_test_weakening, has_static_skip_marker
+from .tautology import check_test_tautology, check_test_weakening, has_static_skip_marker, moved_assertion_changes
 
 
 _MAT_GO_IMPORT_RE = re.compile(r'"([^"]+)"')
@@ -1119,6 +1119,20 @@ def run_matrix(
             if cf.surface == FileSurface.TEST and cf.status in {"D", "M", "R"}
         )
 
+        py_tests = [cf for cf in changed_files
+                    if cf.surface == FileSurface.TEST and cf.path.endswith(".py")]
+        removed = [wt_base / (cf.old_path or cf.path) for cf in py_tests if cf.status in {"D", "R"}]
+        added = [wt_head / cf.path for cf in py_tests if cf.status in {"A", "R"}]
+        for name, src, dest, line, lost, gained in moved_assertion_changes(removed, added):
+            notices.append(Notice(
+                level="warning",
+                title=f"Changed assertions in possible test move: {name}",
+                message=(f"From {src.relative_to(wt_base).as_posix()}. "
+                         f"Removed: {lost[:200]}. Added: {gained[:200]}."),
+                file=dest.relative_to(wt_head).as_posix(),
+                line=line,
+            ))
+
         adapter_head_ids: dict[str, set[str]] = {}
         seen_tamper_ids: set[str] = set()
         for adapter in available_adapters:
@@ -1128,6 +1142,7 @@ def run_matrix(
             adapter_head_ids[adapter.name] = head_ids
             skip_missing_check = adapter.name == "cmd" and not cfg.junit_path
 
+            skip_trees: dict[Path, ast.Module] = {}
             for tid in sorted(adapter_base_pass[adapter.name]):
                 rel_file = _mat_test_file_from_id(tid, adapter.name, wt_base)
                 tname = _mat_test_name_from_id(tid, adapter.name)
@@ -1189,8 +1204,8 @@ def run_matrix(
                             )
                         )
                 elif rel_file:
-                    head_skip = has_static_skip_marker(wt_head / rel_file, tname)
-                    base_skip = has_static_skip_marker(wt_base / rel_file, tname)
+                    head_skip = has_static_skip_marker(wt_head / rel_file, tname, trees=skip_trees)
+                    base_skip = has_static_skip_marker(wt_base / rel_file, tname, trees=skip_trees)
                     if head_skip and not base_skip:
                         seen_tamper_ids.add(tid)
                         seen_tamper_ids.add(base_test_id(tid, adapter.name))
@@ -1209,6 +1224,7 @@ def run_matrix(
                             )
                         )
 
+        weakened: set[str] = set()
         # Universal check_test_weakening on all modified BASE test files (decoupled from run_head_tests)
         for cf in changed_files:
             if cf.surface != FileSurface.TEST or cf.status not in {"M", "R"}:
@@ -1219,6 +1235,8 @@ def run_matrix(
                 base_test_path, head_test_path
             ):
                 full_tid = f"{cf.path}::{qname}"
+                if cf.path.endswith(".py") and not spec_override:
+                    weakened.add(full_tid)
                 if "static skip/xfail" in reason and full_tid in seen_tamper_ids:
                     continue
                 if "t.Skip" in reason and any(
@@ -1440,7 +1458,19 @@ def run_matrix(
             else {}
         )
 
-        if not exec_src_diff or not modified_targets:
+        # A weakened test already failed on candidate code. Do not let a
+        # reverse run of its replacement mask that conclusive rejection.
+        rejected = any(
+            v.verdict == Verdict.FAIL_BEHAVIOR_DRIFT and v.test_id
+            and base_test_id(v.test_id, "pytest") in weakened
+            for v in violations
+        )
+        if rejected:
+            cells.append(CellSummary(
+                cell="3", status="SKIPPED",
+                detail="Original test failed in Cell 2 and its replacement was weakened",
+            ))
+        elif not exec_src_diff or not modified_targets:
             cells.append(
                 CellSummary(
                     cell="3",

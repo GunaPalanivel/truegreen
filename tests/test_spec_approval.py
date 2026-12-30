@@ -250,3 +250,37 @@ def test_separate_record_review(tmp_path: Path, case: str) -> None:
     else:
         assert report.exit_code == EXIT_VIOLATION
         assert any(v.file == _RECORD for v in report.violations)
+
+
+def test_weakened_failing_contract_stops_before_reverse_run(tmp_path: Path) -> None:
+    repo, _, _, _ = _history(tmp_path, "missing")
+    base = _commit(repo, {
+        "tests/test_cart.py": "from cart import total\ndef test_total():\n    assert total() == 6\n    assert total() > 0\n",
+    }, "original assertions")
+    _commit(repo, {
+        "cart.py": "def total():\n    return 7\n",
+        "tests/test_cart.py": "from cart import total\ndef test_total():\n    assert total() > 0\n",
+    }, "remove contract")
+    env = _env(base, False)
+    env.pop("CHECKMATE_PR_NUMBER")
+    report = run_matrix(load_config(repo, env), base_env=env)
+    assert report.exit_code == EXIT_VIOLATION
+    cells = {cell.cell: cell for cell in report.cells}
+    assert cells["3"].status == "SKIPPED"
+    assert "weakened" in cells["3"].detail
+    assert cells["4"].status == "PASS"
+
+
+def test_split_test_reports_changed_assertion_subject(tmp_path: Path) -> None:
+    repo, _, _, _ = _history(tmp_path, "missing")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "rm", "tests/test_cart.py")
+    _commit(repo, {
+        "tests/cart/test_total.py": "from cart import total\ndef test_total():\n    assert abs(total()) == 6\n",
+    }, "move test and change subject")
+    env = _env(base, False)
+    env.pop("CHECKMATE_PR_NUMBER")
+    report = run_matrix(load_config(repo, env), base_env=env)
+    assert report.exit_code == EXIT_VIOLATION
+    assert any("test_total" in n.title and "total()" in n.message
+               and "abs(total())" in n.message for n in report.notices)
