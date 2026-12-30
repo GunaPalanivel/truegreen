@@ -1029,9 +1029,11 @@ def run_matrix(
         c1_fail = 0
         c1_skip = 0
         c1_error = False
+        c1_ids: list[str] = []
 
         for adapter in available_adapters:
             c1_results = adapter.run(wt_base, dep_plan.base_env, c1_timeout)
+            c1_ids.extend(f"{adapter.name}:{res.test_id}" for res in c1_results if res.scope == "test")
             for res in c1_results:
                 if res.failure_kind == FailureKind.INFRA or (
                     res.scope in {"module", "package"}
@@ -1082,6 +1084,8 @@ def run_matrix(
                 failed=c1_fail,
                 skipped=c1_skip,
                 detail="BASE x BASE baseline",
+                observed_test_ids=c1_ids,
+                selected_targets=[f"{adapter.name}:<all>" for adapter in available_adapters],
             )
         )
 
@@ -1225,9 +1229,12 @@ def run_matrix(
         c2_fail = 0
         c2_skip = 0
         c2_had_error = False
+        c2_ids: list[str] = []
+        c2_excluded: list[str] = []
 
         for adapter in available_adapters:
             c2_results = adapter.run(wt_c2, dep_plan.head_env, c2_timeout)
+            c2_ids.extend(f"{adapter.name}:{res.test_id}" for res in c2_results if res.scope == "test")
             base_pass_set = adapter_base_pass[adapter.name]
             base_fail_set = adapter_base_fail[adapter.name]
 
@@ -1268,6 +1275,7 @@ def run_matrix(
                     continue
 
                 if res.test_id in base_fail_set:
+                    c2_excluded.append(f"{adapter.name}:{res.test_id}")
                     continue
 
                 if res.status == "passed":
@@ -1357,6 +1365,9 @@ def run_matrix(
                 failed=c2_fail,
                 skipped=c2_skip,
                 detail="HEAD src x BASE tests + tamper check",
+                observed_test_ids=c2_ids,
+                excluded_test_ids=c2_excluded,
+                selected_targets=[f"{adapter.name}:<all>" for adapter in available_adapters],
             )
         )
 
@@ -1439,6 +1450,8 @@ def run_matrix(
             c3_error = False
             c3_violation = False
             buckets: dict[str, list[TestResult]] = {}
+            c3_ids: list[str] = []
+            c3_targets: list[str] = []
 
             for adapter in available_adapters:
                 adapter_targets = {
@@ -1475,12 +1488,14 @@ def run_matrix(
                 else:
                     run_targets = sorted(adapter_targets.keys())
 
+                c3_targets.extend(f"{adapter.name}:{target}" for target in run_targets)
                 raw_c3 = adapter.run(
                     wt_c3, dep_plan.base_env, c3_timeout, target_tests=run_targets
                 )
                 c3_results = _mat_filter_c3_results(
                     raw_c3, adapter.name, adapter_targets
                 )
+                c3_ids.extend(f"{adapter.name}:{res.test_id}" for res in c3_results if res.scope == "test")
 
                 for res in c3_results:
                     if res.scope in {"module", "package"} and res.status in {
@@ -1783,6 +1798,8 @@ def run_matrix(
                     failed=c3_fail,
                     skipped=c3_skip,
                     detail="BASE src x HEAD new/modified test buckets",
+                    observed_test_ids=c3_ids,
+                    selected_targets=c3_targets,
                 )
             )
 
@@ -1797,11 +1814,14 @@ def run_matrix(
         c4_skip = 0
         c4_error = False
         c4_head_fail = False
+        c4_ids: list[str] = []
+        c4_excluded: list[str] = []
 
         if cfg.run_head_tests:
             c4_timeout = compute_cell_timeout(cfg.deadline_epoch, 1)
             for adapter in available_adapters:
                 c4_results = adapter.run(wt_head, dep_plan.head_env, c4_timeout)
+                c4_ids.extend(f"{adapter.name}:{res.test_id}" for res in c4_results if res.scope == "test")
                 base_pass_set = adapter_base_pass[adapter.name]
                 base_fail_set = adapter_base_fail[adapter.name]
                 for res in c4_results:
@@ -1824,6 +1844,7 @@ def run_matrix(
                         c4_pass += 1
                     elif res.status in {"failed", "error"}:
                         if res.scope == "test" and res.test_id in base_fail_set:
+                            c4_excluded.append(f"{adapter.name}:{res.test_id}")
                             continue
                         c4_fail += 1
                         c4_head_fail = True
@@ -1883,6 +1904,12 @@ def run_matrix(
                 passed=c4_pass,
                 failed=c4_fail,
                 skipped=c4_skip,
+                observed_test_ids=c4_ids,
+                excluded_test_ids=c4_excluded,
+                selected_targets=(
+                    [f"{adapter.name}:<all>" for adapter in available_adapters]
+                    if cfg.run_head_tests else []
+                ),
                 detail=(
                     "HEAD x HEAD + integrity guard"
                     if cfg.run_head_tests

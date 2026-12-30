@@ -85,6 +85,9 @@ class CellSummary:
     failed: int = 0
     skipped: int = 0
     detail: str = ""
+    observed_test_ids: list[str] = field(default_factory=list)
+    excluded_test_ids: list[str] = field(default_factory=list)
+    selected_targets: list[str] = field(default_factory=list)
 
 
 @dataclass

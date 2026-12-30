@@ -150,6 +150,20 @@ def format_sandbox_summary(report: MatrixReport) -> str:
             f"{cell.passed} | {cell.failed} | {cell.skipped} | "
             f"{_escape_summary_text(cell.detail)} |"
         )
+    for cell in report.cells:
+        if not cell.observed_test_ids and not cell.selected_targets:
+            continue
+        header_lines.extend([
+            "",
+            f"**Cell {_escape_summary_text(cell.cell)} evidence:** "
+            f"{len(cell.observed_test_ids)} observed test IDs; "
+            f"{len(cell.excluded_test_ids)} pre-existing failures excluded.",
+        ])
+        for label, values in (("Targets", cell.selected_targets), ("Observed IDs", cell.observed_test_ids), ("Excluded IDs", cell.excluded_test_ids)):
+            kept = [value for value in values[:5] if len(value) <= 240]
+            if values:
+                rendered = ", ".join(f"`{_escape_summary_text(value)}`" for value in kept) or "none shown"
+                header_lines.append(f"{label}: {rendered} ({len(values) - len(kept)} omitted).")
     if report.verdict_reason:
         header_lines.append("")
         header_lines.append(f"**Reason:** {_escape_summary_text(report.verdict_reason)}")
@@ -226,6 +240,11 @@ def _truncate_str(value: str, max_len: int) -> str:
     return value[: max_len - 3] + "..."
 
 
+def _report_id_fields(name: str, values: list[str], max_ids: int, max_str: int) -> dict[str, Any]:
+    kept = [value for value in values[:max_ids] if len(value) <= max_str]
+    return {name: kept, f"{name}_truncated_count": len(values) - len(kept)}
+
+
 def _build_report_payload(
     report: MatrixReport,
     max_violations: int,
@@ -240,12 +259,15 @@ def _build_report_payload(
     payload: dict[str, Any] = {
         "verdict": report.verdict.value,
         "exit_code": report.exit_code,
-        "base_rev": _truncate_str(report.base_rev, max_str),
-        "head_rev": _truncate_str(report.head_rev, max_str),
-        "runners": [_truncate_str(r, max_str) for r in report.runners],
+        "base_rev": _truncate_str(report.base_rev, 128),
+        "head_rev": _truncate_str(report.head_rev, 128),
+        "runners": [_truncate_str(r, max_str) for r in report.runners[:max_ids]],
+        "runners_truncated_count": max(0, len(report.runners) - max_ids),
         "unavailable_runners": [_truncate_str(r, max_str) for r in report.unavailable_runners[:max_ids]],
+        "unavailable_runners_truncated_count": max(0, len(report.unavailable_runners) - max_ids),
         "unsupported_files": [_truncate_str(f, max_str) for f in report.unsupported_files[:max_ids]],
-        "verdict_reason": _truncate_str(report.verdict_reason, max_str),
+        "unsupported_files_truncated_count": max(0, len(report.unsupported_files) - max_ids),
+        "verdict_reason": _truncate_str(report.verdict_reason or report.agent_directive or report.verdict.value, max_str),
         "approval": (
             {
                 "status": report.approval.status,
@@ -265,9 +287,15 @@ def _build_report_payload(
                 "failed": c.failed,
                 "skipped": c.skipped,
                 "detail": _truncate_str(c.detail, max_str),
+                "observed_test_count": len(c.observed_test_ids),
+                "excluded_test_count": len(c.excluded_test_ids),
+                **_report_id_fields("observed_test_ids", c.observed_test_ids, max_ids, max_str),
+                **_report_id_fields("excluded_test_ids", c.excluded_test_ids, max_ids, max_str),
+                **_report_id_fields("selected_targets", c.selected_targets, max_ids, max_str),
             }
-            for c in report.cells
+            for c in report.cells[:5]
         ],
+        "cells_truncated_count": max(0, len(report.cells) - 5),
         "violations": [
             {
                 "verdict": v.verdict.value,
@@ -294,6 +322,7 @@ def _build_report_payload(
             for n in sliced_notices
         ],
         "baseline_pass_count": len(report.baseline_pass_ids),
+        **_report_id_fields("baseline_pass_ids", report.baseline_pass_ids, max_ids, max_str),
         "baseline_fail_ids": [_truncate_str(x, max_str) for x in sliced_fail_ids],
         "new_api_ids": [_truncate_str(x, max_str) for x in sliced_new_api_ids],
         "agent_directive": _truncate_str(report.agent_directive, max_str),
@@ -337,6 +366,21 @@ def format_report_json(report: MatrixReport) -> str:
     minimal: dict[str, Any] = {
         "verdict": report.verdict.value,
         "exit_code": report.exit_code,
+        "base_rev": _truncate_str(report.base_rev, 128),
+        "head_rev": _truncate_str(report.head_rev, 128),
+        "verdict_reason": _truncate_str(report.verdict_reason or report.agent_directive or report.verdict.value, 200),
+        "runners": [],
+        "runners_truncated_count": len(report.runners),
+        "cells": [],
+        "cells_truncated_count": len(report.cells),
+        "approval": (
+            {
+                "status": report.approval.status,
+                "candidate_rev": report.approval.candidate_rev,
+                "policy_rev": report.approval.policy_rev,
+                "reason": _truncate_str(report.approval.reason, 80),
+            } if report.approval is not None else None
+        ),
         "agent_directive": _truncate_str(report.agent_directive, 200),
         "violations_truncated_count": len(report.violations),
     }
