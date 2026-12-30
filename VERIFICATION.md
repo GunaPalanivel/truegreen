@@ -1,5 +1,15 @@
 # Verification
 
+## Export a local SARIF report
+
+Use a trusted checkout. Save the JSON object after `CHECKMATE_REPORT_JSON: ` as `report.json`. Match its base, candidate and tested revision to the hosted run first. Nested checks can print reports for other commits.
+
+```sh
+python scripts/export_sarif.py --run-id "$RUN_ID" < report.json > truegreen.sarif
+```
+
+Use the Chainguard run UUID for `RUN_ID`. The exporter reads up to 16 KiB and makes no network requests. Inspect the run properties for the verdict, checker exit code and omitted finding count. A successful conversion can contain blocking findings. Cell 2 tests come from the base revision, so their line numbers can differ from the candidate. Keep the tested merge SHA even when GitHub cannot resolve it.
+
 ## Hosted checks
 
 The [first hosted demo](https://github.com/GunaPalanivel/truegreen-demo/pull/1) shows the [discount regression blocked](https://github.com/GunaPalanivel/truegreen-demo/runs/161763557455) and the [corrected commit passed](https://github.com/GunaPalanivel/truegreen-demo/runs/161764222234). The Check bundle was split into six load steps so the guest could start it within the command argument size limit.
