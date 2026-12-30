@@ -17,6 +17,7 @@ checks:
     vars:
       TMPDIR: /var/tmp
       CHECKMATE_PR_LABELS: "${{ context.github.pull_request.labels }}"
+      CHECKMATE_PR_NUMBER: "${{ context.github.pull_request.number }}"
       CHECKMATE_RUN_HEAD_TESTS: "true"
       CHECKMATE_ALLOW_SPEC_LABEL: "spec-change"
     steps:
@@ -157,6 +158,17 @@ checks:
               new_api_ids: list[str] = field(default_factory=list)
               agent_directive: str = ""
               dynamic_skip_checked: bool = True
+              approval: Optional[SpecApproval] = None
+
+
+          @dataclass(frozen=True)
+          class SpecApproval:
+              status: str
+              candidate_rev: str
+              policy_rev: str
+              reason: str
+              reviewer: str = ""
+              review_url: str = ""
 
 
           # --- truegreen/config.py ---
@@ -197,6 +209,7 @@ checks:
               install_cmd: Optional[str]
               tmp_root: Path
               deadline_epoch: Optional[float]
+              pr_number: str = ""
 
               @property
               def spec_override_active(self) -> bool:
@@ -315,6 +328,7 @@ checks:
                   install_cmd=install_cmd,
                   tmp_root=tmp_root,
                   deadline_epoch=deadline_epoch,
+                  pr_number=effective_env.get("CHECKMATE_PR_NUMBER", "").strip(),
               )
 
 
@@ -595,6 +609,17 @@ checks:
                   "unavailable_runners": [_truncate_str(r, max_str) for r in report.unavailable_runners[:max_ids]],
                   "unsupported_files": [_truncate_str(f, max_str) for f in report.unsupported_files[:max_ids]],
                   "verdict_reason": _truncate_str(report.verdict_reason, max_str),
+                  "approval": (
+                      {
+                          "status": report.approval.status,
+                          "candidate_rev": report.approval.candidate_rev,
+                          "policy_rev": report.approval.policy_rev,
+                          "reason": _truncate_str(report.approval.reason, max_str),
+                          "reviewer": _truncate_str(report.approval.reviewer, max_str),
+                          "review_url": _truncate_str(report.approval.review_url, max_str),
+                      }
+                      if report.approval is not None else None
+                  ),
                   "cells": [
                       {
                           "cell": c.cell,
@@ -853,6 +878,8 @@ checks:
                   return FileSurface.OTHER
 
               # 1. INTEGRITY (highest precedence)
+              if rel == ".chainguard/truegreen-approval.json":
+                  return FileSurface.INTEGRITY
               if parts[0] == ".chainguard":
                   if len(parts) >= 2 and parts[1] == "ci":
                       return FileSurface.INTEGRITY
@@ -970,7 +997,11 @@ checks:
                               status=code,
                               path=new_p,
                               old_path=old_p,
-                              surface=classify_path(new_p),
+                              surface=(
+                                  FileSurface.INTEGRITY
+                                  if classify_path(old_p) == FileSurface.INTEGRITY
+                                  else classify_path(new_p)
+                              ),
                           )
                       )
                   else:
@@ -1869,6 +1900,11 @@ checks:
               test_files: list[ChangedFile],
               env: Mapping[str, str] | None = None,
           ) -> dict[str, set[str] | None]:
+          CHECKMATE_EOF
+      - name: load-2
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               targets: dict[str, set[str] | None] = {}
               for cf in test_files:
                   if cf.surface != FileSurface.TEST or cf.status not in {"A", "M", "R", "C"}:
@@ -1900,11 +1936,6 @@ checks:
               return targets
 
 
-          CHECKMATE_EOF
-      - name: load-2
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
           def _git_path_matches_module(
               rel_path: str, mod_parts: list[str], raw_symbol: str = ""
           ) -> bool:
@@ -2051,6 +2082,94 @@ checks:
                                           symbols.add(node.name)
 
               return symbols
+
+
+          # --- truegreen/approval.py ---
+          _APPROVAL_PATH = ".chainguard/truegreen-approval.json"
+          _APPROVAL_LIMIT = 8192
+
+
+          def _approval_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+              result: dict[str, object] = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("duplicate approval field")
+                  result[key] = value
+              return result
+
+
+          def read_spec_approval(
+              repo_root: Path,
+              base_rev: str,
+              tested_rev: str,
+              requested: bool,
+              pr_number: str,
+              tmp_root: Path,
+              env: Mapping[str, str],
+          ) -> SpecApproval:
+              child_env = build_child_env(env, tmp_root)
+              candidate = tested_rev
+              if pr_number:
+                  if not re.fullmatch(r"[1-9][0-9]*", pr_number):
+                      return SpecApproval("invalid", "", base_rev, "Invalid pull request number")
+                  try:
+                      parents = subprocess.run(
+                          ["git", "rev-list", "--parents", "-n", "1", tested_rev],
+                          cwd=repo_root, env=child_env, capture_output=True,
+                          text=True, encoding="utf-8", timeout=15, check=False,
+                      )
+                  except (OSError, subprocess.TimeoutExpired):
+                      return SpecApproval("invalid", "", base_rev, "Cannot read tested merge parents")
+                  identities = parents.stdout.split()
+                  if parents.returncode != 0 or len(identities) != 3 or identities[1] != base_rev:
+                      return SpecApproval("invalid", "", base_rev, "Tested merge does not match protected base")
+                  candidate = identities[2]
+              if not requested:
+                  return SpecApproval("not_requested", candidate, base_rev, "No specification change requested")
+
+              object_name = f"{base_rev}:{_APPROVAL_PATH}"
+              try:
+                  metadata = subprocess.run(
+                      ["git", "cat-file", "-s", object_name],
+                      cwd=repo_root, env=child_env, capture_output=True,
+                      text=True, encoding="utf-8", timeout=15, check=False,
+                  )
+                  if metadata.returncode != 0:
+                      return SpecApproval("missing", candidate, base_rev, "No approval record on protected base")
+                  if not metadata.stdout.strip().isdigit() or int(metadata.stdout.strip()) > _APPROVAL_LIMIT:
+                      return SpecApproval("invalid", candidate, base_rev, "Approval record exceeds size limit")
+                  content = subprocess.run(
+                      ["git", "cat-file", "blob", object_name],
+                      cwd=repo_root, env=child_env, capture_output=True,
+                      timeout=15, check=False,
+                  )
+                  if content.returncode != 0 or len(content.stdout) > _APPROVAL_LIMIT:
+                      return SpecApproval("invalid", candidate, base_rev, "Cannot read approval record blob")
+                  record = json.loads(content.stdout.decode("utf-8"), object_pairs_hook=_approval_object)
+              except (OSError, subprocess.TimeoutExpired, UnicodeError, ValueError, RecursionError):
+                  return SpecApproval("invalid", candidate, base_rev, "Malformed approval record")
+
+              fields = {"version", "candidate_rev", "reviewer", "review_url"}
+              if (
+                  not isinstance(record, dict) or set(record) != fields
+                  or type(record["version"]) is not int or record["version"] != 1
+                  or not isinstance(record["candidate_rev"], str)
+                  or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", record["candidate_rev"])
+                  or not isinstance(record["reviewer"], str)
+                  or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", record["reviewer"])
+                  or not isinstance(record["review_url"], str)
+                  or not re.fullmatch(
+                      r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*#pullrequestreview-[1-9][0-9]*",
+                      record["review_url"],
+                  )
+              ):
+                  return SpecApproval("invalid", candidate, base_rev, "Invalid approval record fields")
+              if record["candidate_rev"] != candidate:
+                  return SpecApproval("stale", candidate, base_rev, "Approval names a different candidate commit")
+              return SpecApproval(
+                  "approved", candidate, base_rev, "Protected base authorizes exact candidate",
+                  reviewer=record["reviewer"], review_url=record["review_url"],
+              )
 
 
           # --- truegreen/deps.py ---
@@ -3271,7 +3390,7 @@ checks:
                   base_path = wt_base / (cf.old_path or rel)
                   head_path = wt_head / rel
 
-                  if rel.startswith(".chainguard/"):
+                  if rel.startswith(".chainguard/") or (cf.old_path or "").startswith(".chainguard/"):
                       violations.append(
                           _int_violation(
                               rel,
@@ -3561,6 +3680,11 @@ checks:
                   return None
               try:
                   source = file_path.read_text(encoding="utf-8")
+          CHECKMATE_EOF
+      - name: load-3
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               except OSError:
                   return None
 
@@ -3692,11 +3816,6 @@ checks:
                       if dotted in {"pytest.raises", "pytest.warns", "pytest.fail"}:
                           real_count += 1
                       elif dotted.startswith("self.assert") or leaf.startswith("assert"):
-          CHECKMATE_EOF
-      - name: load-3
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           if leaf == "assertIsNotNone":
                               is_not_none_count += 1
                           elif leaf in {"assertTrue", "assertFalse"} and node.args and _taut_is_pure_constant(node.args[0]):
@@ -5096,6 +5215,11 @@ checks:
                   if is_collection_err:
                       scope = "module"
                       test_id = rel_file or normalize_test_id(
+          CHECKMATE_EOF
+      - name: load-4
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           name or classname or "<module>", wt_dir
                       )
                   else:
@@ -5260,11 +5384,6 @@ checks:
                   tid, scope, rel, _ = case_info(tc)
                   if scope == "module":
                       try:
-          CHECKMATE_EOF
-      - name: load-4
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           tc.debug()
                       except Exception:
                           errors.append(f"{tid}: {traceback.format_exc()}")
@@ -6834,6 +6953,11 @@ checks:
               wolfi_package = "nodejs-22"
 
               def detect(self, wt_dir: Path, changed_files: list[ChangedFile]) -> bool:
+          CHECKMATE_EOF
+      - name: load-5
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   if not (wt_dir / "package.json").is_file():
                       return False
                   return bool(_node_discover_test_files(wt_dir))
@@ -6975,11 +7099,6 @@ checks:
                                   test_id=f"<{tool}>",
                                   scope="module",
                                   status="error",
-          CHECKMATE_EOF
-      - name: load-5
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                   failure_kind=fk if fk != FailureKind.OTHER else FailureKind.INFRA,
                                   message=msg,
                                   missing_symbol=sym,
@@ -7928,7 +8047,7 @@ checks:
                   return "Inconclusive; required verification could not run. Inspect violations for missing revision, runtime, or adapter."
               if verdict == Verdict.PASS:
                   if any(v.downgraded_by_label for v in violations):
-                      return "Passed with spec-change label override; review downgraded warnings."
+                      return "Passed with protected-base approval for this candidate; review downgraded warnings."
                   return "All 2x2 matrix checks passed."
               if verdict == Verdict.PASS_NEW_API:
                   return "Passed; new API surface tests verified against HEAD declarations."
@@ -7944,7 +8063,8 @@ checks:
               base_env: Mapping[str, str] | None = None,
           ) -> MatrixReport:
               eff_env = os.environ if base_env is None else base_env
-              spec_override = cfg.spec_override_active
+              approval = None
+              spec_override = False
 
               base_sha = _mat_resolve_commit(cfg.repo_root, cfg.base_rev, cfg.tmp_root, eff_env)
               head_sha = _mat_resolve_commit(cfg.repo_root, cfg.head_rev, cfg.tmp_root, eff_env)
@@ -7971,12 +8091,18 @@ checks:
                       exit_code=EXIT_HARNESS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       violations=[v],
                       dynamic_skip_checked=cfg.run_head_tests,
                       agent_directive=f"Inconclusive: {reason}.",
                   )
 
               cfg = replace(cfg, base_rev=base_sha, head_rev=head_sha)
+              approval = read_spec_approval(
+                  cfg.repo_root, base_sha, head_sha, cfg.spec_override_active,
+                  cfg.pr_number, cfg.tmp_root, eff_env,
+              )
+              spec_override = approval.status == "approved"
 
               if base_sha == head_sha:
                   return MatrixReport(
@@ -7984,6 +8110,7 @@ checks:
                       exit_code=EXIT_PASS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       dynamic_skip_checked=cfg.run_head_tests,
                       agent_directive="Base equals head; empty diff (not applicable).",
                   )
@@ -8005,12 +8132,20 @@ checks:
                       exit_code=EXIT_HARNESS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       violations=[v],
                       dynamic_skip_checked=cfg.run_head_tests,
                       agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
                   )
 
               notices: list[Notice] = []
+              if cfg.spec_override_active:
+                  notices.append(Notice(
+                      level="notice" if spec_override else "warning",
+                      title=f"Specification approval: {approval.status}",
+                      message=approval.reason,
+                      file=".chainguard/truegreen-approval.json",
+                  ))
               for cf in changed_files:
                   for candidate in (cf.path, cf.old_path):
                       if candidate and is_workflow_or_codeowners_path(candidate):
@@ -8050,6 +8185,7 @@ checks:
                       exit_code=EXIT_PASS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       notices=notices,
                       verdict_reason="Confirmed docs/non-code-only diff with valid revisions.",
                       dynamic_skip_checked=cfg.run_head_tests,
@@ -8087,6 +8223,7 @@ checks:
                       exit_code=EXIT_HARNESS,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       unsupported_files=unsupported_src_files,
                       verdict_reason=f"Unsupported source language(s): {', '.join(exts)}",
                       notices=notices,
@@ -8129,6 +8266,7 @@ checks:
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
+                          approval=approval,
                           violations=[v],
                           dynamic_skip_checked=cfg.run_head_tests,
                           agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
@@ -8156,6 +8294,7 @@ checks:
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
+                          approval=approval,
                           violations=[v],
                           dynamic_skip_checked=cfg.run_head_tests,
                           agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
@@ -8169,6 +8308,7 @@ checks:
                               exit_code=EXIT_VIOLATION,
                               base_rev=cfg.base_rev,
                               head_rev=cfg.head_rev,
+                              approval=approval,
                               violations=early_cg,
                               dynamic_skip_checked=cfg.run_head_tests,
                               agent_directive=_mat_build_directive(Verdict.FAIL_INTEGRITY, early_cg),
@@ -8183,6 +8323,7 @@ checks:
                                   exit_code=EXIT_VIOLATION,
                                   base_rev=cfg.base_rev,
                                   head_rev=cfg.head_rev,
+                                  approval=approval,
                                   violations=cg_violations,
                                   dynamic_skip_checked=cfg.run_head_tests,
                                   agent_directive=_mat_build_directive(Verdict.FAIL_INTEGRITY, cg_violations),
@@ -8203,6 +8344,7 @@ checks:
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
+                          approval=approval,
                           violations=[v],
                           dynamic_skip_checked=cfg.run_head_tests,
                           agent_directive=f"Inconclusive: {msg}",
@@ -8225,6 +8367,7 @@ checks:
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
+                          approval=approval,
                           runners=[a.name for a in detected_adapters],
                           violations=[v],
                           dynamic_skip_checked=cfg.run_head_tests,
@@ -8258,6 +8401,7 @@ checks:
                                   exit_code=EXIT_HARNESS,
                                   base_rev=cfg.base_rev,
                                   head_rev=cfg.head_rev,
+                                  approval=approval,
                                   runners=[adapter.name],
                                   violations=[v],
                                   dynamic_skip_checked=cfg.run_head_tests,
@@ -8292,6 +8436,7 @@ checks:
                               exit_code=EXIT_VIOLATION,
                               base_rev=cfg.base_rev,
                               head_rev=cfg.head_rev,
+                              approval=approval,
                               notices=notices,
                               violations=cg_violations,
                               dynamic_skip_checked=cfg.run_head_tests,
@@ -8322,6 +8467,7 @@ checks:
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
+                          approval=approval,
                           unavailable_runners=[a.name for a, _ in unavailable_info],
                           unsupported_files=unsupported_src_files,
                           verdict_reason=msg,
@@ -8455,6 +8601,11 @@ checks:
                               head_skip = _mat_go_pkg_static_skip(wt_head, rel_pkg, tname)
                               base_skip = _mat_go_pkg_static_skip(wt_base, rel_pkg, tname)
                               if head_skip and not base_skip:
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                   go_tf = _mat_find_go_test_file(wt_head, rel_pkg, tname)
                                   go_rel_file = (
                                       go_tf.relative_to(wt_head).as_posix()
@@ -8588,11 +8739,6 @@ checks:
                                   c2_fail += 1
                                   violations.append(
                                       Violation(
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                           verdict=Verdict.ERROR_HARNESS,
                                           cell="2",
                                           title=f"Cell 2 harness error ({adapter.name})",
@@ -9213,6 +9359,7 @@ checks:
                       exit_code=exit_code,
                       base_rev=cfg.base_rev,
                       head_rev=cfg.head_rev,
+                      approval=approval,
                       runners=runner_names,
                       unavailable_runners=[a.name for a, _ in unavailable_info],
                       unsupported_files=unsupported_src_files,

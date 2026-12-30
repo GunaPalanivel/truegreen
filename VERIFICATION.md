@@ -85,6 +85,12 @@ python -m truegreen --repo ../go-cmp
 
 ## Test suites
 
+The exact-candidate approval tests use local Git histories with a protected-base branch, a candidate branch, and a two-parent test merge. They exercise label-only, candidate-only, missing, malformed, duplicate, stale, and exact-candidate records. A follow-up commit invalidates the old approval. These are synthetic authorization fixtures; they do not demonstrate an independent human review or GitHub merge protection. That live proof is pending.
+
+```sh
+python -m pytest tests/test_spec_approval.py -q
+```
+
 | Suite | What to inspect |
 | --- | --- |
 | `python -m pytest tests/test_adapters.py -q` | Actual pytest, Go and Node output parsing, including a genuine missing-symbol control for the JUnit regression. |

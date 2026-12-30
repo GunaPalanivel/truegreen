@@ -246,6 +246,17 @@ def _build_report_payload(
         "unavailable_runners": [_truncate_str(r, max_str) for r in report.unavailable_runners[:max_ids]],
         "unsupported_files": [_truncate_str(f, max_str) for f in report.unsupported_files[:max_ids]],
         "verdict_reason": _truncate_str(report.verdict_reason, max_str),
+        "approval": (
+            {
+                "status": report.approval.status,
+                "candidate_rev": report.approval.candidate_rev,
+                "policy_rev": report.approval.policy_rev,
+                "reason": _truncate_str(report.approval.reason, max_str),
+                "reviewer": _truncate_str(report.approval.reviewer, max_str),
+                "review_url": _truncate_str(report.approval.review_url, max_str),
+            }
+            if report.approval is not None else None
+        ),
         "cells": [
             {
                 "cell": c.cell,

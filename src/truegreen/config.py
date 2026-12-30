@@ -50,6 +50,7 @@ class TruegreenConfig:
     install_cmd: Optional[str]
     tmp_root: Path
     deadline_epoch: Optional[float]
+    pr_number: str = ""
 
     @property
     def spec_override_active(self) -> bool:
@@ -168,6 +169,7 @@ def load_config(
         install_cmd=install_cmd,
         tmp_root=tmp_root,
         deadline_epoch=deadline_epoch,
+        pr_number=effective_env.get("CHECKMATE_PR_NUMBER", "").strip(),
     )
 
 

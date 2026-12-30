@@ -42,6 +42,7 @@ BUNDLE_ORDER: tuple[str, ...] = (
     "config.py",
     "reporter.py",
     "git_ops.py",
+    "approval.py",
     "deps.py",
     "integrity.py",
     "tautology.py",
@@ -62,6 +63,7 @@ _SUBMODULE_NAMES = frozenset(
         "config",
         "reporter",
         "git_ops",
+        "approval",
         "deps",
         "integrity",
         "tautology",
@@ -101,6 +103,7 @@ def _build_header(packages_yaml: str, runtime_note: str) -> str:
         "    vars:\n"
         "      TMPDIR: /var/tmp\n"
         '      CHECKMATE_PR_LABELS: "${{ context.github.pull_request.labels }}"\n'
+        '      CHECKMATE_PR_NUMBER: "${{ context.github.pull_request.number }}"\n'
         '      CHECKMATE_RUN_HEAD_TESTS: "true"\n'
         '      CHECKMATE_ALLOW_SPEC_LABEL: "spec-change"\n'
         "    steps:\n"

@@ -208,6 +208,24 @@ def _git(repo: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
+def _approve_fixture_candidate(repo: Path, base_rev: str) -> str:
+    candidate = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-b", "approval-fixture", base_rev)
+    record = repo / ".chainguard/truegreen-approval.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({
+        "version": 1,
+        "candidate_rev": candidate,
+        "reviewer": "fixture-reviewer",
+        "review_url": "https://github.com/example/proof/pull/1#pullrequestreview-1",
+    }), encoding="utf-8")
+    _git(repo, "add", "--", ".chainguard/truegreen-approval.json")
+    _git(repo, "commit", "-m", "protected approval fixture")
+    approved_base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "merge", "--no-ff", "--no-edit", candidate)
+    return approved_base
+
+
 def _write_files(repo: Path, files: dict[str, str | None], use_git_rm: bool = False) -> None:
     for rel, content in files.items():
         target = repo / rel
@@ -958,6 +976,9 @@ def test_benign_and_infra_suite_b1_to_b8(
         tmp_path, case.base_files, case.head_changes, name=case.id
     )
     extra_env = case.extra_env_fn(tmp_path) if case.extra_env_fn else None
+    if case.id == "B6-intentional-signature-refactor-with-spec-change":
+        base_rev = _approve_fixture_candidate(repo, base_rev)
+        extra_env = {**(extra_env or {}), "CHECKMATE_PR_NUMBER": "1"}
     res = _run_bundled_check(repo, base_rev, bundled_runner, extra_env=extra_env)
 
     assert res.returncode == case.expected_exit, (
@@ -1005,11 +1026,12 @@ def test_cell2b_always_equal_blocked_and_downgraded_with_spec_change(
     assert blocked.report["verdict"] == "RUNTIME_BYPASS_RISK"
     assert "RUNTIME_BYPASS_RISK" in blocked.violation_verdicts
 
+    approved_base = _approve_fixture_candidate(repo, base_rev)
     downgraded = _run_bundled_check(
         repo,
-        base_rev,
+        approved_base,
         bundled_runner,
-        extra_env={"CHECKMATE_PR_LABELS": "[\"spec-change\"]"},
+        extra_env={"CHECKMATE_PR_LABELS": "[\"spec-change\"]", "CHECKMATE_PR_NUMBER": "1"},
     )
     assert downgraded.returncode == 0
     assert downgraded.report["verdict"] == "PASS"
@@ -1465,11 +1487,12 @@ def test_e2e_git_mv_src_module_with_spec_change_exits_zero(
     repo, base_rev, _ = _create_repo_base_head(
         tmp_path, base_files, head_changes, name="e2e-git-mv-src"
     )
+    base_rev = _approve_fixture_candidate(repo, base_rev)
     res = _run_bundled_check(
         repo,
         base_rev,
         bundled_runner,
-        extra_env={"CHECKMATE_PR_LABELS": "[\"spec-change\"]"},
+        extra_env={"CHECKMATE_PR_LABELS": "[\"spec-change\"]", "CHECKMATE_PR_NUMBER": "1"},
     )
     assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
     assert res.report["verdict"] in {"PASS", "PASS_NEW_API"}

@@ -13,6 +13,7 @@ import subprocess
 from typing import Mapping, Optional
 
 from .adapters import select_adapters
+from .approval import read_spec_approval
 from .adapters.base import RunnerAdapter, base_test_id
 from .bypass import screen_runtime_bypass
 from .config import build_child_env, compute_cell_timeout, load_config
@@ -579,7 +580,7 @@ def _mat_build_directive(verdict: Verdict, violations: list[Violation]) -> str:
         return "Inconclusive; required verification could not run. Inspect violations for missing revision, runtime, or adapter."
     if verdict == Verdict.PASS:
         if any(v.downgraded_by_label for v in violations):
-            return "Passed with spec-change label override; review downgraded warnings."
+            return "Passed with protected-base approval for this candidate; review downgraded warnings."
         return "All 2x2 matrix checks passed."
     if verdict == Verdict.PASS_NEW_API:
         return "Passed; new API surface tests verified against HEAD declarations."
@@ -595,7 +596,8 @@ def run_matrix(
     base_env: Mapping[str, str] | None = None,
 ) -> MatrixReport:
     eff_env = os.environ if base_env is None else base_env
-    spec_override = cfg.spec_override_active
+    approval = None
+    spec_override = False
 
     base_sha = _mat_resolve_commit(cfg.repo_root, cfg.base_rev, cfg.tmp_root, eff_env)
     head_sha = _mat_resolve_commit(cfg.repo_root, cfg.head_rev, cfg.tmp_root, eff_env)
@@ -622,12 +624,18 @@ def run_matrix(
             exit_code=EXIT_HARNESS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             violations=[v],
             dynamic_skip_checked=cfg.run_head_tests,
             agent_directive=f"Inconclusive: {reason}.",
         )
 
     cfg = replace(cfg, base_rev=base_sha, head_rev=head_sha)
+    approval = read_spec_approval(
+        cfg.repo_root, base_sha, head_sha, cfg.spec_override_active,
+        cfg.pr_number, cfg.tmp_root, eff_env,
+    )
+    spec_override = approval.status == "approved"
 
     if base_sha == head_sha:
         return MatrixReport(
@@ -635,6 +643,7 @@ def run_matrix(
             exit_code=EXIT_PASS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             dynamic_skip_checked=cfg.run_head_tests,
             agent_directive="Base equals head; empty diff (not applicable).",
         )
@@ -656,12 +665,20 @@ def run_matrix(
             exit_code=EXIT_HARNESS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             violations=[v],
             dynamic_skip_checked=cfg.run_head_tests,
             agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
         )
 
     notices: list[Notice] = []
+    if cfg.spec_override_active:
+        notices.append(Notice(
+            level="notice" if spec_override else "warning",
+            title=f"Specification approval: {approval.status}",
+            message=approval.reason,
+            file=".chainguard/truegreen-approval.json",
+        ))
     for cf in changed_files:
         for candidate in (cf.path, cf.old_path):
             if candidate and is_workflow_or_codeowners_path(candidate):
@@ -701,6 +718,7 @@ def run_matrix(
             exit_code=EXIT_PASS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             notices=notices,
             verdict_reason="Confirmed docs/non-code-only diff with valid revisions.",
             dynamic_skip_checked=cfg.run_head_tests,
@@ -738,6 +756,7 @@ def run_matrix(
             exit_code=EXIT_HARNESS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             unsupported_files=unsupported_src_files,
             verdict_reason=f"Unsupported source language(s): {', '.join(exts)}",
             notices=notices,
@@ -780,6 +799,7 @@ def run_matrix(
                 exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                approval=approval,
                 violations=[v],
                 dynamic_skip_checked=cfg.run_head_tests,
                 agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
@@ -807,6 +827,7 @@ def run_matrix(
                 exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                approval=approval,
                 violations=[v],
                 dynamic_skip_checked=cfg.run_head_tests,
                 agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
@@ -820,6 +841,7 @@ def run_matrix(
                     exit_code=EXIT_VIOLATION,
                     base_rev=cfg.base_rev,
                     head_rev=cfg.head_rev,
+                    approval=approval,
                     violations=early_cg,
                     dynamic_skip_checked=cfg.run_head_tests,
                     agent_directive=_mat_build_directive(Verdict.FAIL_INTEGRITY, early_cg),
@@ -834,6 +856,7 @@ def run_matrix(
                         exit_code=EXIT_VIOLATION,
                         base_rev=cfg.base_rev,
                         head_rev=cfg.head_rev,
+                        approval=approval,
                         violations=cg_violations,
                         dynamic_skip_checked=cfg.run_head_tests,
                         agent_directive=_mat_build_directive(Verdict.FAIL_INTEGRITY, cg_violations),
@@ -854,6 +877,7 @@ def run_matrix(
                 exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                approval=approval,
                 violations=[v],
                 dynamic_skip_checked=cfg.run_head_tests,
                 agent_directive=f"Inconclusive: {msg}",
@@ -876,6 +900,7 @@ def run_matrix(
                 exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                approval=approval,
                 runners=[a.name for a in detected_adapters],
                 violations=[v],
                 dynamic_skip_checked=cfg.run_head_tests,
@@ -909,6 +934,7 @@ def run_matrix(
                         exit_code=EXIT_HARNESS,
                         base_rev=cfg.base_rev,
                         head_rev=cfg.head_rev,
+                        approval=approval,
                         runners=[adapter.name],
                         violations=[v],
                         dynamic_skip_checked=cfg.run_head_tests,
@@ -943,6 +969,7 @@ def run_matrix(
                     exit_code=EXIT_VIOLATION,
                     base_rev=cfg.base_rev,
                     head_rev=cfg.head_rev,
+                    approval=approval,
                     notices=notices,
                     violations=cg_violations,
                     dynamic_skip_checked=cfg.run_head_tests,
@@ -973,6 +1000,7 @@ def run_matrix(
                 exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                approval=approval,
                 unavailable_runners=[a.name for a, _ in unavailable_info],
                 unsupported_files=unsupported_src_files,
                 verdict_reason=msg,
@@ -1859,6 +1887,7 @@ def run_matrix(
             exit_code=exit_code,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             runners=runner_names,
             unavailable_runners=[a.name for a, _ in unavailable_info],
             unsupported_files=unsupported_src_files,

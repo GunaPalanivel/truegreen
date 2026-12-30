@@ -14,7 +14,26 @@ Require `Chainguard Checks (presubmit)` in the branch ruleset. On a team repo, a
 
 This repository's [main ruleset](https://github.com/GunaPalanivel/truegreen/rules/30705740) requires the Chainguard status and restricts branch deletion and non-fast-forward changes. It has one code owner. GitHub requires a different person for PR approval, so the repository does not enforce code-owner approval. The rule and owner setup is visible in [CODEOWNERS](.github/CODEOWNERS).
 
-Treat `spec-change` as a review decision. Anyone with permission to apply the label can request the documented overrides. Review the changed contract and the downgraded findings before merging.
+## Approve a contract change
+
+Treat `spec-change` as a request. The checker reads `.chainguard/truegreen-approval.json` from the resolved base commit before candidate execution. The record must name the exact candidate:
+
+```json
+{
+  "version": 1,
+  "candidate_rev": "<full candidate commit ID>",
+  "reviewer": "<GitHub reviewer login>",
+  "review_url": "https://github.com/OWNER/REPO/pull/NUMBER#pullrequestreview-ID"
+}
+```
+
+An eligible reviewer must review that commit, then land the record through a separately protected setup path. Protect this file through `.chainguard/` ownership and required independent approval. Read back the GitHub review, approved commit, and effective rules. The record is an authorization made by the protected-base maintainers; its reviewer fields are provenance, not authenticated proof of a GitHub review inside the guest. The checker uses no GitHub token and does not contact GitHub to verify those fields.
+
+The hosted preset binds the PR number. For a PR run, the tested commit must have exactly two parents and its first parent must equal the resolved base. Approval matches its second parent, the PR's candidate commit. A new push makes the old approval stale. Local direct comparisons use the selected candidate itself and leave `CHECKMATE_PR_NUMBER` unset. A candidate-only record has no effect. Missing, malformed, oversized, duplicate-field, or stale records grant no override.
+
+To replay an approved PR locally, merge its candidate into the base containing the approval record in a disposable checkout. Set the real PR number, select that merge as `CHECKMATE_HEAD_REF`, and select its first parent as `CHAINGUARD_BASE_REVISION`. Comparing the newer approval base directly to the older candidate would delete the protected record, so that direct comparison remains blocked. Keep the record in the tested tree; approval never exempts its deletion.
+
+This repository has not demonstrated the independent human approval workflow yet. Keep that live gate pending until the protected setup, second review, and mergeability evidence exist. A valid-looking reviewer name or URL alone does not establish independent approval.
 
 ## Report a vulnerability
 

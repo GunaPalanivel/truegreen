@@ -977,7 +977,7 @@ def check_integrity(
         base_path = wt_base / (cf.old_path or rel)
         head_path = wt_head / rel
 
-        if rel.startswith(".chainguard/"):
+        if rel.startswith(".chainguard/") or (cf.old_path or "").startswith(".chainguard/"):
             violations.append(
                 _int_violation(
                     rel,

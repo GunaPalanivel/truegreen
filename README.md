@@ -43,7 +43,7 @@ The default runner detects pytest, unittest, Go, Vitest, Jest, or Node's built-i
 
 The Go runner includes executable examples in its test inventory. Removing an example is checked in the same way as removing a passing test.
 
-The `spec-change` label can downgrade expected behavior changes, existing-test edits, some fixture or runner configuration edits, and some operator overload findings. Check configuration and reviewer policy changes, harness errors, inconclusive results, hollow tests, and head build failures still block. See [Security](SECURITY.md) for the permissions and trust model.
+The `spec-change` label requests a contract override. Eligible findings are downgraded only when `.chainguard/truegreen-approval.json` on the protected base authorizes the exact candidate commit. A label alone, a stale record, or a record added by the candidate grants no override. Check configuration and reviewer policy changes, harness errors, inconclusive results, hollow tests, and head build failures still block. See [Security](SECURITY.md) for the approval setup and trust model.
 
 ### Runner settings
 
@@ -56,7 +56,8 @@ The `spec-change` label can downgrade expected behavior changes, existing-test e
 | `CHECKMATE_JUNIT_PATH` | Optional JUnit XML path for the custom command. |
 | `CHECKMATE_INSTALL_CMD` | Optional dependency install command when manifest hashes change. |
 | `CHECKMATE_PR_LABELS` | PR labels as a JSON array or a comma-separated list. Leave unset for an unlabeled local run. |
-| `CHECKMATE_ALLOW_SPEC_LABEL` | Name of the override label. Defaults to `spec-change`. |
+| `CHECKMATE_PR_NUMBER` | Bound by the hosted preset for a PR. Requires a two-parent tested merge whose first parent is the base; its second parent is the candidate approval identity. Leave unset for direct local comparisons. |
+| `CHECKMATE_ALLOW_SPEC_LABEL` | Name of the request label. Defaults to `spec-change`; matching protected-base authorization is also required. |
 | `CHECKMATE_RUN_HEAD_TESTS` | Defaults to `true`. Turning it off keeps the Cell 4 integrity checks active and skips candidate-on-candidate tests. |
 | `TMPDIR` | Scratch path. The supplied presets use `/var/tmp`. |
 | `CG_DEADLINE` | Optional deadline for budgeting test subprocess time. |

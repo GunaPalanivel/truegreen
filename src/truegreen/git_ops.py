@@ -175,6 +175,8 @@ def classify_path(path: str) -> FileSurface:
         return FileSurface.OTHER
 
     # 1. INTEGRITY (highest precedence)
+    if rel == ".chainguard/truegreen-approval.json":
+        return FileSurface.INTEGRITY
     if parts[0] == ".chainguard":
         if len(parts) >= 2 and parts[1] == "ci":
             return FileSurface.INTEGRITY
@@ -292,7 +294,11 @@ def get_changed_files(
                     status=code,
                     path=new_p,
                     old_path=old_p,
-                    surface=classify_path(new_p),
+                    surface=(
+                        FileSurface.INTEGRITY
+                        if classify_path(old_p) == FileSurface.INTEGRITY
+                        else classify_path(new_p)
+                    ),
                 )
             )
         else:
