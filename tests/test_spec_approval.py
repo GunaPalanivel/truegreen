@@ -211,3 +211,42 @@ def test_report_defaults_to_no_approval_decision() -> None:
     report = MatrixReport(Verdict.PASS, EXIT_PASS, "base", "candidate")
     assert hasattr(report, "approval")
     assert report.approval is None
+
+
+@pytest.mark.parametrize("case", [
+    "new", "replace", "no_opt_in", "mixed", "malformed", "wrong_repo",
+    "same_pr", "self_enable", "wrong_reviewer", "requested",
+])
+def test_separate_record_review(tmp_path: Path, case: str) -> None:
+    repo, original, candidate, _ = _history(tmp_path, "missing")
+    _git(repo, "checkout", "--detach", original)
+    policy = ".chainguard/truegreen-record-review"
+    setup = {policy: "example/proof @reviewer\n"}
+    if case == "replace":
+        setup[_RECORD] = _record(original)
+    base = original if case in {"no_opt_in", "self_enable"} else _commit(repo, setup, "opt in")
+    data = json.loads(_record(candidate))
+    if case == "wrong_repo":
+        data["review_url"] = data["review_url"].replace("example/", "other/")
+    if case == "wrong_reviewer":
+        data["reviewer"] = "someone"
+    files = {_RECORD: "{" if case == "malformed" else json.dumps(data)}
+    if case == "mixed":
+        files["README.md"] = "additional change"
+    if case == "self_enable":
+        files.update(setup)
+    record_commit = _commit(repo, files, "propose record")
+    _git(repo, "checkout", "--detach", base)
+    _git(repo, "merge", "--no-ff", "--no-edit", record_commit)
+    env = _env(base, requested=case == "requested")
+    env["CHECKMATE_PR_NUMBER"] = "1" if case == "same_pr" else "2"
+    report = run_matrix(load_config(repo, env), base_env=env)
+    if case in {"new", "replace"}:
+        assert report.exit_code == EXIT_PASS
+        assert report.verdict.value == "SKIPPED"
+        assert not report.dynamic_skip_checked
+        assert report.approval.status == "not_requested"
+        assert "independent" in report.verdict_reason
+    else:
+        assert report.exit_code == EXIT_VIOLATION
+        assert any(v.file == _RECORD for v in report.violations)

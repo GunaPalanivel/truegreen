@@ -1092,3 +1092,26 @@ def test_python_pytest_adapter_bare_pytest_and_unittest_helpers(
     changed_broken = [_changed("tests/test_broken.py", FileSurface.TEST)]
     assert pytest_adapter.detect(syntax_bare, changed_broken) is True
     assert unittest_adapter.detect(syntax_bare, changed_broken) is False
+
+
+def test_go_multiline_comparison_requires_error_events(tmp_path: Path) -> None:
+    from truegreen.adapters.go_runner import _go_parse_json_events
+
+    def classify(kinds):
+        events = [
+            {"Action": "output", "OutputType": kind, "Output": line + "\n"}
+            for kind, line in zip(kinds, [
+                "    util_test.go:1589: panic message:",
+                "        got:  cannot ignore empty interface",
+                "        want: IgnoreInterfaces requires a non-empty interface",
+            ])
+        ]
+        events.append({"Action": "fail"})
+        raw = "\n".join(json.dumps(dict(event, Package="cmp", Test="TestPanic/IgnoreInterfaces#04"))
+                        for event in events)
+        results, _ = _go_parse_json_events(raw, tmp_path, "cmp")
+        return results[0].failure_kind
+
+    assert classify(["error", "error-continue", "error-continue"]) == FailureKind.ASSERTION
+    assert classify(["log", "log-continue", "log-continue"]) == FailureKind.OTHER
+    assert classify(["error", "error-continue", "log-continue"]) == FailureKind.OTHER

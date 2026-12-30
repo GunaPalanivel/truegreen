@@ -2187,6 +2187,20 @@ checks:
               if not requested:
                   return SpecApproval("not_requested", candidate, base_rev, "No specification change requested")
 
+              record = _read_approval_record(repo_root, base_rev, candidate, child_env)
+              if isinstance(record, SpecApproval):
+                  return record
+              if record["candidate_rev"] != candidate:
+                  return SpecApproval("stale", candidate, base_rev, "Approval names a different candidate commit")
+              return SpecApproval(
+                  "approved", candidate, base_rev, "Protected base authorizes exact candidate",
+                  reviewer=record["reviewer"], review_url=record["review_url"],
+              )
+
+
+          def _read_approval_record(
+              repo_root: Path, base_rev: str, candidate: str, child_env: Mapping[str, str],
+          ) -> dict | SpecApproval:
               object_name = f"{base_rev}:{_APPROVAL_PATH}"
               try:
                   metadata = subprocess.run(
@@ -2224,12 +2238,50 @@ checks:
                   )
               ):
                   return SpecApproval("invalid", candidate, base_rev, "Invalid approval record fields")
-              if record["candidate_rev"] != candidate:
-                  return SpecApproval("stale", candidate, base_rev, "Approval names a different candidate commit")
-              return SpecApproval(
-                  "approved", candidate, base_rev, "Protected base authorizes exact candidate",
-                  reviewer=record["reviewer"], review_url=record["review_url"],
-              )
+              return record
+
+
+          def is_separate_record_review(
+              repo_root: Path, base: str, tested: str, approval: SpecApproval,
+              pr_number: str, tmp_root: Path, env: Mapping[str, str],
+          ) -> bool:
+              """Recognize a data-only proposal where GitHub must enforce independent review."""
+              if not pr_number or approval.status != "not_requested":
+                  return False
+              child_env = build_child_env(env, tmp_root)
+
+              def git(*args: str, data: bytes | None = None) -> bytes:
+                  return subprocess.run(
+                      ["git", *args], input=data, env=child_env, cwd=repo_root,
+                      capture_output=True, check=True, timeout=15,
+                  ).stdout
+
+              try:
+                  # Check the complete tree delta without path normalization or rename detection.
+                  delta = git("diff", "--ignore-submodules=none", "--no-renames", "--name-only",
+                              "-z", base, tested, "--")
+                  if delta != _APPROVAL_PATH.encode() + b"\0":
+                      return False
+                  entry = git("ls-tree", tested, "--", _APPROVAL_PATH)
+                  if not entry.startswith(b"100644 blob "):
+                      return False
+                  record = _read_approval_record(repo_root, tested, approval.candidate_rev, child_env)
+                  if isinstance(record, SpecApproval) or record["candidate_rev"] in {
+                      base, tested, approval.candidate_rev,
+                  }:
+                      return False
+                  # The record parser has already validated the URL and reviewer syntax.
+                  repo, review = record["review_url"].removeprefix("https://github.com/").split("/pull/")
+                  if review.split("#")[0] == pr_number:
+                      return False
+                  policy = ".chainguard/truegreen-record-review"
+                  expected = f"{repo} @{record['reviewer']}\n".encode()
+                  blob = git("hash-object", "--stdin", data=expected).strip()
+                  return git("ls-tree", base, "--", policy) == (
+                      b"100644 blob " + blob + b"\t" + policy.encode() + b"\n"
+                  )
+              except (OSError, subprocess.SubprocessError, ValueError):
+                  return False
 
 
           # --- truegreen/deps.py ---
@@ -3559,6 +3611,11 @@ checks:
                       )
                   elif name in {"setup.cfg", "pytest.ini", "tox.ini"}:
                       violations.extend(
+          CHECKMATE_EOF
+      - name: load-3
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           _int_check_ini_file(base_path, head_path, rel, cf.status, spec_override)
                       )
                   elif name == "conftest.py":
@@ -3613,11 +3670,6 @@ checks:
               r"""(?:^|[^\w$])(?:(?:describe|context)\.(?:skip|todo)|x(?:describe|context))\s*\(\s*(?:(['"`])(.+?)\1)?"""
           )
           _TAUT_JS_XTEST_RE = re.compile(
-          CHECKMATE_EOF
-      - name: load-3
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               r"""(?:^|[^\w$])(?:xit|xtest)\s*\(\s*(['"`])(.+?)\1"""
           )
           _TAUT_JS_ASSERT_RE = re.compile(r"\b(?:expect|assert)\s*(?:\.\w+\s*)?\(")
@@ -5118,6 +5170,11 @@ checks:
                           if (
                               os.path.isfile(cand)
                               and os.access(cand, os.X_OK)
+          CHECKMATE_EOF
+      - name: load-4
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                               and not _base_is_windows_apps_path(cand)
                           ):
                               return cand
@@ -5178,11 +5235,6 @@ checks:
                               return FailureKind.MISSING_SYMBOL, f"{mod}.{sym}"
                           return FailureKind.MISSING_SYMBOL, sym
                       if mode == "mod_attr":
-          CHECKMATE_EOF
-      - name: load-4
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           return FailureKind.MISSING_SYMBOL, f"{match.group(1)}.{match.group(2)}"
                       sym_val = match.group(1)
                       if sym_val.endswith((".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx")):
@@ -6329,6 +6381,8 @@ checks:
               seen_tests: set[tuple[str, str]] = set()
               parents_with_subtests: set[tuple[str, str]] = set()
               test_has_nonframe_output: set[tuple[str, str]] = set()
+              pending_got: set[tuple[str, str]] = set()
+              comparisons: set[tuple[str, str]] = set()
               saw_json = False
 
               for raw_line in stdout_text.splitlines():
@@ -6361,6 +6415,13 @@ checks:
 
                       if action == "output" and output:
                           test_outputs.setdefault(key, []).append(output)
+                          # A single t.Errorf can span separate JSON events. Ignore t.Log output.
+                          continuation = ev.get("OutputType") == "error-continue"
+                          if key in pending_got and continuation and re.match(r"\s*want:\s*\S", output):
+                              comparisons.add(key)
+                          pending_got.discard(key)
+                          if continuation and re.match(r"\s*got:\s*\S", output):
+                              pending_got.add(key)
                           if not output.lstrip().startswith(_GO_FRAME_PREFIXES):
                               test_has_nonframe_output.add(key)
                       elif action == "pass":
@@ -6412,6 +6473,8 @@ checks:
                   sym: Optional[str] = None
                   if status == "failed":
                       fk, sym = classify_failure_kind(msg)
+                      if fk == FailureKind.OTHER and key in comparisons:
+                          fk = FailureKind.ASSERTION
 
                   results.append(
                       TestResult(
@@ -6821,6 +6884,11 @@ checks:
                       block_lines: list[str] = []
                       idx += 1
                       while idx < len(lines):
+          CHECKMATE_EOF
+      - name: load-5
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           nxt = lines[idx]
                           nxt_indent = len(nxt) - len(nxt.lstrip(" "))
                           if nxt.strip() and nxt_indent <= block_indent:
@@ -6909,11 +6977,6 @@ checks:
                   dir_m = _NODE_TAP_DIRECTIVE_RE.match(rest_desc)
                   if dir_m:
                       desc = dir_m.group(1).strip()
-          CHECKMATE_EOF
-      - name: load-5
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                       directive = dir_m.group(2).upper()
                       if directive == "SKIP":
                           status = "skipped"
@@ -8280,6 +8343,23 @@ checks:
                   )
 
               notices: list[Notice] = []
+              if (
+                  len(changed_files) == 1
+                  and changed_files[0].path == ".chainguard/truegreen-approval.json"
+                  and changed_files[0].status in {"A", "M"}
+                  and is_separate_record_review(
+                      cfg.repo_root, base_sha, head_sha, approval, cfg.pr_number, cfg.tmp_root, eff_env,
+                  )
+              ):
+                  reason = "Record-only proposal. GitHub must enforce independent owner review."
+                  return MatrixReport(
+                      verdict=Verdict.SKIPPED, exit_code=EXIT_PASS, base_rev=base_sha, head_rev=head_sha,
+                      approval=approval, verdict_reason=reason, agent_directive=reason,
+                      dynamic_skip_checked=False,
+                      notices=[Notice(level="warning", title="Approval record proposed",
+                                      message=reason, file=changed_files[0].path)],
+                  )
+
               if cfg.spec_override_active:
                   notices.append(Notice(
                       level="notice" if spec_override else "warning",
@@ -8492,6 +8572,11 @@ checks:
                       )
                       return MatrixReport(
                           verdict=Verdict.INCONCLUSIVE,
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
                           head_rev=cfg.head_rev,
@@ -8583,11 +8668,6 @@ checks:
                       cg_violations = check_integrity(wt_base, wt_head, cg_changed, spec_override=False)
                       if cg_violations:
                           return MatrixReport(
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                               verdict=Verdict.FAIL_INTEGRITY,
                               exit_code=EXIT_VIOLATION,
                               base_rev=cfg.base_rev,
@@ -9370,11 +9450,9 @@ checks:
                           )
                           if not discriminating:
                               c3_violation = True
-                              first = b_results[0]
-                              any_failed = any(
-                                  r.status in {"failed", "error"} for r in b_results
-                              )
-                              if any_failed:
+                              failed = next((r for r in b_results if r.status in {"failed", "error"}), None)
+                              first = failed or b_results[0]
+                              if failed is not None:
                                   rubber_msg = (
                                       f"New/modified test(s) targeting '{bkey}' failed with an "
                                       f"unclassified error (not a recognized assertion/signature "

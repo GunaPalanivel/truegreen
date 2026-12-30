@@ -54,6 +54,20 @@ def read_spec_approval(
     if not requested:
         return SpecApproval("not_requested", candidate, base_rev, "No specification change requested")
 
+    record = _read_approval_record(repo_root, base_rev, candidate, child_env)
+    if isinstance(record, SpecApproval):
+        return record
+    if record["candidate_rev"] != candidate:
+        return SpecApproval("stale", candidate, base_rev, "Approval names a different candidate commit")
+    return SpecApproval(
+        "approved", candidate, base_rev, "Protected base authorizes exact candidate",
+        reviewer=record["reviewer"], review_url=record["review_url"],
+    )
+
+
+def _read_approval_record(
+    repo_root: Path, base_rev: str, candidate: str, child_env: Mapping[str, str],
+) -> dict | SpecApproval:
     object_name = f"{base_rev}:{_APPROVAL_PATH}"
     try:
         metadata = subprocess.run(
@@ -91,9 +105,47 @@ def read_spec_approval(
         )
     ):
         return SpecApproval("invalid", candidate, base_rev, "Invalid approval record fields")
-    if record["candidate_rev"] != candidate:
-        return SpecApproval("stale", candidate, base_rev, "Approval names a different candidate commit")
-    return SpecApproval(
-        "approved", candidate, base_rev, "Protected base authorizes exact candidate",
-        reviewer=record["reviewer"], review_url=record["review_url"],
-    )
+    return record
+
+
+def is_separate_record_review(
+    repo_root: Path, base: str, tested: str, approval: SpecApproval,
+    pr_number: str, tmp_root: Path, env: Mapping[str, str],
+) -> bool:
+    """Recognize a data-only proposal where GitHub must enforce independent review."""
+    if not pr_number or approval.status != "not_requested":
+        return False
+    child_env = build_child_env(env, tmp_root)
+
+    def git(*args: str, data: bytes | None = None) -> bytes:
+        return subprocess.run(
+            ["git", *args], input=data, env=child_env, cwd=repo_root,
+            capture_output=True, check=True, timeout=15,
+        ).stdout
+
+    try:
+        # Check the complete tree delta without path normalization or rename detection.
+        delta = git("diff", "--ignore-submodules=none", "--no-renames", "--name-only",
+                    "-z", base, tested, "--")
+        if delta != _APPROVAL_PATH.encode() + b"\0":
+            return False
+        entry = git("ls-tree", tested, "--", _APPROVAL_PATH)
+        if not entry.startswith(b"100644 blob "):
+            return False
+        record = _read_approval_record(repo_root, tested, approval.candidate_rev, child_env)
+        if isinstance(record, SpecApproval) or record["candidate_rev"] in {
+            base, tested, approval.candidate_rev,
+        }:
+            return False
+        # The record parser has already validated the URL and reviewer syntax.
+        repo, review = record["review_url"].removeprefix("https://github.com/").split("/pull/")
+        if review.split("#")[0] == pr_number:
+            return False
+        policy = ".chainguard/truegreen-record-review"
+        expected = f"{repo} @{record['reviewer']}\n".encode()
+        blob = git("hash-object", "--stdin", data=expected).strip()
+        return git("ls-tree", base, "--", policy) == (
+            b"100644 blob " + blob + b"\t" + policy.encode() + b"\n"
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False

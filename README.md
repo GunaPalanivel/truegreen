@@ -43,7 +43,9 @@ The default runner detects pytest, unittest, Go, Vitest, Jest, or Node's built-i
 
 The Go runner includes executable examples in its test inventory. Removing an example is checked in the same way as removing a passing test.
 
-The `spec-change` label requests a contract override. Eligible findings are downgraded only when `.chainguard/truegreen-approval.json` on the protected base authorizes the exact candidate commit. A label alone, a stale record, or a record added by the candidate grants no override. Check configuration and reviewer policy changes, harness errors, inconclusive results, hollow tests, and head build failures still block. See [Security](SECURITY.md) for the approval setup and trust model.
+The `spec-change` label requests a contract override. Eligible findings are downgraded only when `.chainguard/truegreen-approval.json` on the protected base authorizes the exact candidate commit. A label alone, a stale record, or a record added by the candidate grants no override. Check configuration and reviewer policy changes, harness errors, inconclusive results, hollow tests, and head build failures still block.
+
+Record edits block by default. Teams that enforce independent GitHub reviews can [delegate a separate record-only PR](SECURITY.md#separate-approval-record-prs). A skipped record check leaves the approval decision to GitHub.
 
 Reviewer-policy protection covers `REVIEW.md`, CodeRabbit YAML, Copilot review instructions, Claude hook and MCP settings, project MCP server definitions, and explicitly referenced scripts under `.claude/hooks/`. Ordinary agent guides remain editable. See [Security](SECURITY.md) for the exact scope and limits.
 

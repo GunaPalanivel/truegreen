@@ -41,7 +41,19 @@ The hosted preset binds the PR number. For a PR run, the tested commit must have
 
 To replay an approved PR locally, merge its candidate into the base containing the approval record in a disposable checkout. Set the real PR number, select that merge as `CHECKMATE_HEAD_REF`, and select its first parent as `CHAINGUARD_BASE_REVISION`. Comparing the newer approval base directly to the older candidate would delete the protected record, so that direct comparison remains blocked. Keep the record in the tested tree; approval never exempts its deletion.
 
-This repository has not demonstrated the independent human approval workflow yet. Keep that live gate pending until the protected setup, second review, and mergeability evidence exist. A valid-looking reviewer name or URL alone does not establish independent approval.
+### Separate approval record PRs
+
+By default, TrueGreen blocks edits to the approval record. Leave this default in place on a solo repository.
+
+Teams can delegate a record-only PR to GitHub review. **Enable this only after verifying that GitHub blocks unreviewed merges.** The guest cannot query rules or authenticate a review. If review enforcement is disabled, a contributor who can land a record could authorize a later contract change.
+
+1. Require PRs, independent [code-owner review](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners), stale-review dismissal and the required Check. Protect the application paths, `/.chainguard/` and CODEOWNERS itself. Verify the effective rules, bypass permissions and a blocked attempt without approval.
+2. During trusted setup, put one line such as `example/proof @reviewer` in `.chainguard/truegreen-record-review` on the protected base. Use the exact repository and reviewer spelling, one space and a final LF. The marker is a protected Check file. A candidate cannot enable the exception for itself.
+3. After the owner reviews the application commit, open a different PR that only adds or replaces the regular, non-executable approval JSON file. Leave off the request label. The record must name the configured reviewer and link to another PR in the configured repository.
+4. Expect `SKIPPED` with a warning on the record PR. The checker delegates this decision to GitHub. It grants no override. Before merging, independently verify the linked review, reviewer eligibility and exact application SHA. Require GitHub to block the record PR until its own review is complete.
+5. Rerun the application PR against the updated base. Check both merge parents and the current GitHub review state. A new candidate commit requires a new record.
+
+The independent GitHub review and mergeability sequence remains unverified on the proof fork.
 
 ## Report a vulnerability
 

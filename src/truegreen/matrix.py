@@ -13,7 +13,7 @@ import subprocess
 from typing import Mapping, Optional
 
 from .adapters import select_adapters
-from .approval import read_spec_approval
+from .approval import is_separate_record_review, read_spec_approval
 from .adapters.base import RunnerAdapter, base_test_id
 from .bypass import screen_runtime_bypass
 from .config import build_child_env, compute_cell_timeout, load_config
@@ -673,6 +673,23 @@ def run_matrix(
         )
 
     notices: list[Notice] = []
+    if (
+        len(changed_files) == 1
+        and changed_files[0].path == ".chainguard/truegreen-approval.json"
+        and changed_files[0].status in {"A", "M"}
+        and is_separate_record_review(
+            cfg.repo_root, base_sha, head_sha, approval, cfg.pr_number, cfg.tmp_root, eff_env,
+        )
+    ):
+        reason = "Record-only proposal. GitHub must enforce independent owner review."
+        return MatrixReport(
+            verdict=Verdict.SKIPPED, exit_code=EXIT_PASS, base_rev=base_sha, head_rev=head_sha,
+            approval=approval, verdict_reason=reason, agent_directive=reason,
+            dynamic_skip_checked=False,
+            notices=[Notice(level="warning", title="Approval record proposed",
+                            message=reason, file=changed_files[0].path)],
+        )
+
     if cfg.spec_override_active:
         notices.append(Notice(
             level="notice" if spec_override else "warning",
@@ -1758,11 +1775,9 @@ def run_matrix(
                 )
                 if not discriminating:
                     c3_violation = True
-                    first = b_results[0]
-                    any_failed = any(
-                        r.status in {"failed", "error"} for r in b_results
-                    )
-                    if any_failed:
+                    failed = next((r for r in b_results if r.status in {"failed", "error"}), None)
+                    first = failed or b_results[0]
+                    if failed is not None:
                         rubber_msg = (
                             f"New/modified test(s) targeting '{bkey}' failed with an "
                             f"unclassified error (not a recognized assertion/signature "
