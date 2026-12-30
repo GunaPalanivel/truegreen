@@ -12,7 +12,6 @@ import subprocess
 
 import pytest
 
-from truegreen import matrix as matrix_module
 from truegreen.adapters.go_runner import GoTestAdapter
 from truegreen.config import load_config
 from truegreen.git_ops import ChangedFile, get_changed_files
@@ -166,6 +165,8 @@ def test_base_equals_head_returns_skipped_exit_0(tmp_path: Path) -> None:
 def test_matrix_pins_refs_before_diff_and_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from truegreen import matrix as matrix_module
+
     repo, base_rev = _init_repo(
         tmp_path,
         {

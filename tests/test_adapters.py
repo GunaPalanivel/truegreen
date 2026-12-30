@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import sys
 import venv
 
@@ -415,6 +414,8 @@ def test_python_unittest_adapter_discover_and_failed_test_import_error(
 def test_go_inventory_parses_examples_without_a_toolchain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import subprocess
+
     wt = _write_tree(
         tmp_path / "go_inventory",
         {"go.mod": "module example.com/demo\n\ngo 1.21\n"},
