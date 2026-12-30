@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import venv
 
@@ -409,6 +410,31 @@ def test_python_unittest_adapter_discover_and_failed_test_import_error(
 # ---------------------------------------------------------------------------
 # truegreen.adapters.go_runner
 # ---------------------------------------------------------------------------
+
+
+def test_go_inventory_parses_examples_without_a_toolchain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wt = _write_tree(
+        tmp_path / "go_inventory",
+        {"go.mod": "module example.com/demo\n\ngo 1.21\n"},
+    )
+    env = _host_env(tmp_path)
+    monkeypatch.setattr(
+        "truegreen.adapters.go_runner._go_find_executable", lambda env: "go"
+    )
+    monkeypatch.setattr(
+        "truegreen.adapters.go_runner.subprocess.run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 0,
+            stdout="TestAdd\nExampleAdd\nExampleAdd_negative\nok\texample.com/demo\t0.001s\n",
+            stderr="",
+        ),
+    )
+
+    collected, err = GoTestAdapter().collect_test_ids(wt, env, timeout=60)
+    assert err is None
+    assert collected == {".::TestAdd", ".::ExampleAdd", ".::ExampleAdd_negative"}
 
 
 @pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain not installed")
