@@ -412,6 +412,49 @@ def test_python_unittest_adapter_discover_and_failed_test_import_error(
 
 
 @pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain not installed")
+def test_go_inventory_includes_executed_examples(tmp_path: Path) -> None:
+    adapter = GoTestAdapter()
+    env = _host_env(tmp_path)
+    wt = _write_tree(
+        tmp_path / "go_examples",
+        {
+            "go.mod": "module example.com/demo\n\ngo 1.21\n",
+            "calc.go": "package demo\n\nfunc Add(a, b int) int { return a + b }\n",
+            "calc_test.go": (
+                'package demo\n\nimport "testing"\n\n'
+                'func TestAdd(t *testing.T) {\n'
+                '    if Add(2, 3) != 5 { t.Fatal("bad sum") }\n'
+                '}\n'
+            ),
+            "example_test.go": (
+                'package demo\n\nimport "fmt"\n\n'
+                'func ExampleAdd() {\n'
+                '    fmt.Println(Add(2, 3))\n'
+                '    // Output: 5\n'
+                '}\n\n'
+                'func ExampleAdd_negative() {\n'
+                '    fmt.Println(Add(-2, -3))\n'
+                '    // Output: -5\n'
+                '}\n'
+            ),
+        },
+    )
+    example_ids = {".::ExampleAdd", ".::ExampleAdd_negative"}
+    results = adapter.run(wt, env, timeout=60)
+    assert example_ids <= {r.test_id for r in results if r.status == "passed"}
+
+    collected, err = adapter.collect_test_ids(wt, env, timeout=60)
+    assert err is None
+    assert example_ids <= collected
+
+    (wt / "example_test.go").unlink()
+    after_deletion, err = adapter.collect_test_ids(wt, env, timeout=60)
+    assert err is None
+    assert ".::TestAdd" in after_deletion
+    assert not (example_ids & after_deletion)
+
+
+@pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain not installed")
 def test_go_test_adapter_real_json_subtests_target_run_and_compile_error(
     tmp_path: Path,
 ) -> None:

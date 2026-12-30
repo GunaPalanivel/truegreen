@@ -344,7 +344,7 @@ class GoTestAdapter:
                 buffered.clear()
             elif line.startswith(("?\t", "? ", "FAIL\t", "FAIL ")):
                 buffered.clear()
-            elif line.startswith(("Test", "Benchmark", "Fuzz")):
+            elif line.startswith(("Test", "Benchmark", "Fuzz", "Example")):
                 buffered.append(line)
 
         if proc.returncode != 0:

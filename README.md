@@ -39,6 +39,8 @@ Exit `0` means pass or skip. Read the verdict to tell them apart. Equal revision
 
 The default runner detects pytest, unittest, Go, Vitest, Jest, or Node's built-in test runner. Set `CHECKMATE_TEST_CMD` for a custom command. Use `CHECKMATE_JUNIT_PATH` to read JUnit XML from that command. Unresolved commits, missing runtimes, unsupported source changes, and code changes with no supported suite can produce exit `2`.
 
+The Go runner includes executable examples in its test inventory. Removing an example is checked in the same way as removing a passing test.
+
 The `spec-change` label can downgrade expected behavior changes, existing-test edits, some fixture or runner configuration edits, and some operator overload findings. Check configuration and reviewer policy changes, harness errors, inconclusive results, hollow tests, and head build failures still block. See [Security](SECURITY.md) for the permissions and trust model.
 
 ### Runner settings

@@ -70,6 +70,18 @@ PYTHONPATH=src python3.13 -m truegreen --repo ../truegreen-history
 | [google/uuid#172](https://github.com/google/uuid/pull/172), add UUIDv6 from a custom time | `2d3c2a9` | `PASS_NEW_API`, exit 0. The added test failed against the base. |
 | [google/uuid#156](https://github.com/google/uuid/pull/156), comment typo fixes | `b5b9aeb` | `PASS`, exit 0. The tests passed against both revisions. |
 | [node-test-mocha-reporter#1](https://github.com/gordey4doronin/node-test-mocha-reporter/pull/1), report skipped suites as pending | `3131092` | Candidate tests passed. The default policy blocked the changed output and renamed test. Replaying with `spec-change` recorded both findings as warnings and passed. |
+| [google/go-cmp#410](https://github.com/google/go-cmp/pull/410), add `EquateApproxDuration` | `5deca1c` | After the Go example inventory repair, `PASS_NEW_API`, exit 0. Base and cross-tree baseline each passed 703 tests; candidate passed 726. |
+
+The `go-cmp` case first exposed a false block: the runtime executed Go examples, but the inventory parser omitted their IDs and reported ten unchanged examples as deleted. Adding the `Example` prefix to inventory collection changed the same commit pair from `TEST_TAMPER` to `PASS_NEW_API`. The regression test runs real Go examples and checks inventory both before and after deleting their file.
+
+Replay with a full checkout of `google/go-cmp`, Go 1.27.2, and this checkout on `PYTHONPATH`. These counts came from a local Windows run, without the upstream CI's additional race detector. They are separate from the hosted results above.
+
+```sh
+CHAINGUARD_BASE_REVISION=34ea041a097de130b196ff89f22c1d51385ced61 \
+CHECKMATE_HEAD_REF=5deca1c7dab7d33c102d8d7a26794da148485563 \
+CHECKMATE_RUNNER=go PYTHONPATH=src \
+python -m truegreen --repo ../go-cmp
+```
 
 ## Test suites
 
