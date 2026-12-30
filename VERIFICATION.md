@@ -110,3 +110,24 @@ python -m pytest tests/test_spec_approval.py -q
 | `python -m pytest -q -ra` | Full repository suite. Check the skip report for the runtimes present. |
 
 The [previous README](https://github.com/GunaPalanivel/truegreen/blob/88ddeedf0db440657c195cbdb2f2732fc86c38ae/README.md) records historical calibration and comparison tables, cloud rehearsals, and timing. The 24-case calibration missed four hardcoding cases. Those are fixture results and do not establish detection rates on arbitrary PRs.
+
+## Review a checker upgrade
+
+Run the advisory verifier from a trusted TrueGreen clone with Python 3.13, Git, authenticated `gh` and `chainctl`. Fetch the PR commit into that clone. Keep the reviewed generator and manifest outside the candidate checkout. The verifier executes that generator locally with your user permissions. Review its code before pinning the exact file bytes. Never accept a generator or manifest solely because the PR supplies it.
+
+```sh
+python -I scripts/verify_upgrade.py /trusted/upgrade.json /trusted/bundle.py
+```
+
+Prepare the JSON manifest independently. Record the reason for each intentional change in the review.
+
+| Key | Value |
+| --- | --- |
+| `repository`, `pr` | GitHub owner/repository and numeric PR number targeting main |
+| `base`, `candidate` | Full current base and head commit IDs |
+| `tree` | Git tree shared by the candidate and GitHub test merge. Update the branch first if they differ. |
+| `run` | Chainguard presubmit run UUID |
+| `generator_sha256` | SHA-256 of the reviewed generator, matching the committed Git blob |
+| `changed_tests` | Array of exact baseline test IDs expected to report behavior drift, or an empty array |
+
+This check covers one protected Check edit plus the listed behavior changes. It compares the GitHub and Chainguard revisions, checks the job exit and report, rebuilds all four layouts from Git blobs and validates each with `chainctl`. A mismatch stops the review. Exit zero means the evidence matches the manifest. The required presubmit still failed. Review the source changes and the original logs separately. This command cannot approve a migration, override a finding or merge a PR.
