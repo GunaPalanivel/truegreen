@@ -25,6 +25,7 @@ def test_report_preserves_revision_binding_when_lists_overflow() -> None:
         agent_directive="Verified fixture outcome",
     )
     payload = _payload(report)
+    assert {"base_rev", "head_rev", "runners_truncated_count"} <= payload.keys()
     assert payload["base_rev"] == report.base_rev
     assert payload["head_rev"] == report.head_rev
     assert payload["runners_truncated_count"] == 1000 - len(payload["runners"])
@@ -34,11 +35,12 @@ def test_report_preserves_revision_binding_when_lists_overflow() -> None:
 def test_report_accounts_for_omitted_cell_ids() -> None:
     ids = ["pytest:tests/test_app.py::test_case_" + str(i) for i in range(200)]
     report = MatrixReport(Verdict.PASS, 0, "a" * 40, "b" * 40)
-    report.cells.append(CellSummary(
-        "3", "PASS", observed_test_ids=ids,
-        selected_targets=["pytest:tests/test_app.py"],
-        excluded_test_ids=ids[:50],
-    ))
+    cell = CellSummary("3", "PASS")
+    assert hasattr(cell, "observed_test_ids")
+    cell.observed_test_ids = ids
+    cell.selected_targets = ["pytest:tests/test_app.py"]
+    cell.excluded_test_ids = ids[:50]
+    report.cells.append(cell)
     payload = _payload(report)
     cell = payload["cells"][0]
     assert cell["observed_test_count"] == 200
@@ -69,6 +71,7 @@ def test_real_matrix_reports_selected_and_excluded_test_ids(tmp_path: Path) -> N
     assert report.exit_code == 1
     payload = _payload(report)
     cells = {cell["cell"]: cell for cell in payload["cells"]}
+    assert "observed_test_ids" in cells["1"]
     expected = "pytest:tests/test_app.py::test_current"
     preexisting = "pytest:tests/test_app.py::test_preexisting"
     assert expected in cells["1"]["observed_test_ids"]
