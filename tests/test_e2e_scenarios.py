@@ -985,6 +985,9 @@ def test_benign_and_infra_suite_b1_to_b8(
         f"{case.id} expected exit {case.expected_exit}, got {res.returncode}\n{res.stdout}\n{res.stderr}"
     )
     assert res.report["verdict"] == case.expected_verdict
+    if case.id == "B6-intentional-signature-refactor-with-spec-change":
+        assert isinstance(res.report.get("approval"), dict)
+        assert res.report["approval"]["status"] == "approved"
     if case.expected_annotation_prefix is not None:
         assert any(
             line.startswith(case.expected_annotation_prefix)
@@ -1035,6 +1038,8 @@ def test_cell2b_always_equal_blocked_and_downgraded_with_spec_change(
     )
     assert downgraded.returncode == 0
     assert downgraded.report["verdict"] == "PASS"
+    assert isinstance(downgraded.report.get("approval"), dict)
+    assert downgraded.report["approval"]["status"] == "approved"
     assert any(line.startswith("::warning ") for line in downgraded.annotation_lines)
 
 
@@ -1496,3 +1501,5 @@ def test_e2e_git_mv_src_module_with_spec_change_exits_zero(
     )
     assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
     assert res.report["verdict"] in {"PASS", "PASS_NEW_API"}
+    assert isinstance(res.report.get("approval"), dict)
+    assert res.report["approval"]["status"] == "approved"

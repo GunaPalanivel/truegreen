@@ -45,6 +45,8 @@ The Go runner includes executable examples in its test inventory. Removing an ex
 
 The `spec-change` label requests a contract override. Eligible findings are downgraded only when `.chainguard/truegreen-approval.json` on the protected base authorizes the exact candidate commit. A label alone, a stale record, or a record added by the candidate grants no override. Check configuration and reviewer policy changes, harness errors, inconclusive results, hollow tests, and head build failures still block. See [Security](SECURITY.md) for the approval setup and trust model.
 
+Reviewer-policy protection covers `REVIEW.md`, CodeRabbit YAML, Copilot review instructions, Claude hook and MCP settings, project MCP server definitions, and explicitly referenced scripts under `.claude/hooks/`. Ordinary agent guides remain editable. See [Security](SECURITY.md) for the exact scope and limits.
+
 ### Runner settings
 
 | Variable | Use |

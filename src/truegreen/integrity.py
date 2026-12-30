@@ -11,7 +11,7 @@ import re
 import tomllib
 from typing import Any, Optional
 
-from .git_ops import ChangedFile
+from .git_ops import ChangedFile, is_reviewer_policy_path
 from .models import FileSurface, Verdict, Violation
 
 
@@ -962,6 +962,85 @@ def _int_check_gomod(
     return []
 
 
+_INT_CLAUDE_POLICY_KEYS = frozenset({
+    "hooks", "disableAllHooks", "allowManagedHooksOnly",
+    "enableAllProjectMcpServers", "enabledMcpjsonServers", "disabledMcpjsonServers",
+    "allowedMcpServers", "deniedMcpServers", "mcpServers",
+})
+
+
+def _int_review_excluded(text: Optional[str]) -> bool:
+    if text is None:
+        return True
+    match = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)", text, re.DOTALL)
+    if not match:
+        return False
+    for line in match.group(1).splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if re.fullmatch(r"excludeAgent:\s*(?:code-review|\"code-review\"|'code-review')\s*", line):
+            continue
+        if re.fullmatch(r"applyTo:\s*(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[A-Za-z0-9_./*?,{}! -]+)\s*", line):
+            continue
+        return False
+    fields = re.findall(r"^excludeAgent:\s*([^\r\n]+)$", match.group(1), re.MULTILINE)
+    return len(fields) == 1 and fields[0].strip() in {"code-review", '"code-review"', "'code-review'"}
+
+
+def _int_json_policy(path: Path, keys: frozenset[str]) -> dict[str, Any]:
+    text = _int_read_text(path)
+    if text is None:
+        return {}
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("policy configuration must be an object")
+    return {key: data[key] for key in keys if key in data}
+
+
+def _int_configured_hook(wt_dir: Path, rel: str) -> bool:
+    for name in ("settings.json", "settings.local.json"):
+        values = _int_json_policy(wt_dir / ".claude" / name, frozenset({"hooks"}))
+        pending: list[Any] = [values]
+        while pending:
+            value = pending.pop()
+            if isinstance(value, dict):
+                pending.extend(value.values())
+            elif isinstance(value, list):
+                pending.extend(value)
+            elif isinstance(value, str):
+                reference = r"(?<![A-Za-z0-9_.-])" + re.escape(rel) + r"(?![A-Za-z0-9_./$-])"
+                if re.search(reference, value.replace("\\", "/")):
+                    return True
+    return False
+
+
+def _int_reviewer_change(wt_base: Path, wt_head: Path, cf: ChangedFile) -> bool:
+    old = cf.old_path or cf.path
+    if old != cf.path:
+        return _int_reviewer_change(
+            wt_base, wt_head, ChangedFile("D", old, None, cf.surface)
+        ) or _int_reviewer_change(
+            wt_base, wt_head, ChangedFile("A", cf.path, None, cf.surface)
+        )
+    rel = cf.path
+    if not is_reviewer_policy_path(rel):
+        return False
+    base_path, head_path = wt_base / old, wt_head / cf.path
+    try:
+        if rel.startswith(".github/instructions/"):
+            return not (_int_review_excluded(_int_read_text(base_path)) and _int_review_excluded(_int_read_text(head_path)))
+        if rel in {".claude/settings.json", ".claude/settings.local.json", ".mcp.json"}:
+            keys = frozenset({"mcpServers"}) if rel == ".mcp.json" else _INT_CLAUDE_POLICY_KEYS
+            before = _int_json_policy(base_path, keys)
+            after = _int_json_policy(head_path, keys)
+            return before != after
+        if rel.startswith(".claude/hooks/"):
+            return _int_configured_hook(wt_base, old) or _int_configured_hook(wt_head, cf.path)
+    except (ValueError, RecursionError):
+        return True
+    return True
+
+
 def check_integrity(
     wt_base: Path,
     wt_head: Path,
@@ -986,7 +1065,9 @@ def check_integrity(
                     False,
                 )
             )
-        elif name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}:
+        elif is_reviewer_policy_path(rel) or is_reviewer_policy_path(cf.old_path or ""):
+            if not _int_reviewer_change(wt_base, wt_head, cf):
+                continue
             violations.append(
                 _int_violation(
                     rel,

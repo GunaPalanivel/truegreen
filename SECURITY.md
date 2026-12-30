@@ -14,6 +14,14 @@ Require `Chainguard Checks (presubmit)` in the branch ruleset. On a team repo, a
 
 This repository's [main ruleset](https://github.com/GunaPalanivel/truegreen/rules/30705740) requires the Chainguard status and restricts branch deletion and non-fast-forward changes. It has one code owner. GitHub requires a different person for PR approval, so the repository does not enforce code-owner approval. The rule and owner setup is visible in [CODEOWNERS](.github/CODEOWNERS).
 
+## Reviewer policy coverage
+
+The integrity guard blocks changes to `REVIEW.md`, `.coderabbit.yaml` and `.coderabbit.yml`, `.github/copilot-instructions.md`, and `.github/instructions/**/*.instructions.md`. A path-specific Copilot file is exempt only when both versions have a simple, unambiguous frontmatter declaration excluding `code-review`. Ambiguous frontmatter stays protected. [GitHub instruction scopes](https://docs.github.com/en/copilot/how-tos/copilot-on-github/customize-copilot/add-custom-instructions/add-repository-instructions)
+
+For tracked `.claude/settings.json` and `.claude/settings.local.json`, the guard compares hooks, hook-disable controls, and project MCP enable/disable and allow/deny fields. It compares `mcpServers` in `.mcp.json`. Unrelated settings and MCP metadata can change. Malformed policy JSON and invalid text encoding block. A script under `.claude/hooks/` is protected when the base or candidate settings explicitly reference that repository path in hook configuration. Renaming a protected policy out of its directory does not remove protection. [Claude hook configuration](https://code.claude.com/docs/en/hooks), [project MCP configuration](https://code.claude.com/docs/en/mcp)
+
+This is a static guard for those repository files. It does not establish that an external reviewer is installed or enforce its web settings, user-level configuration, plugins, dynamically constructed hook paths, or runtime server approvals. Ordinary `AGENTS.md`, `CLAUDE.md`, and `SKILL.md` edits remain outside blocking reviewer policy. Required GitHub review and ownership protections must be verified separately.
+
 ## Approve a contract change
 
 Treat `spec-change` as a request. The checker reads `.chainguard/truegreen-approval.json` from the resolved base commit before candidate execution. The record must name the exact candidate:

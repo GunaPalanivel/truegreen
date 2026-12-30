@@ -203,3 +203,11 @@ def test_renaming_approval_out_of_policy_directory_stays_protected(tmp_path: Pat
     violations = check_integrity(repo, repo, changes, spec_override=True)
     assert len(violations) == 1
     assert not violations[0].downgraded_by_label
+
+
+def test_report_defaults_to_no_approval_decision() -> None:
+    from truegreen.models import MatrixReport, Verdict
+
+    report = MatrixReport(Verdict.PASS, EXIT_PASS, "base", "candidate")
+    assert hasattr(report, "approval")
+    assert report.approval is None

@@ -28,6 +28,7 @@ from .git_ops import (
     is_dep_manifest_path,
     is_unsupported_source_path,
     is_workflow_or_codeowners_path,
+    is_reviewer_policy_path,
     match_new_api_declaration,
     prepare_cell2_tree,
     prepare_cell3_tree,
@@ -681,6 +682,14 @@ def run_matrix(
         ))
     for cf in changed_files:
         for candidate in (cf.path, cf.old_path):
+            if candidate and PurePosixPath(candidate).name in {"AGENTS.md", "CLAUDE.md", "SKILL.md"}:
+                notices.append(Notice(
+                    level="notice",
+                    title="Agent guidance modified",
+                    message="Ordinary agent guidance is advisory; review the changed instructions.",
+                    file=candidate,
+                ))
+                break
             if candidate and is_workflow_or_codeowners_path(candidate):
                 notices.append(
                     Notice(
@@ -731,7 +740,9 @@ def run_matrix(
         if cf.surface == FileSurface.INTEGRITY
         and (
             cf.path.startswith(".chainguard/")
-            or PurePosixPath(cf.path).name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}
+            or (cf.old_path or "").startswith(".chainguard/")
+            or is_reviewer_policy_path(cf.path)
+            or is_reviewer_policy_path(cf.old_path or "")
         )
     ]
 

@@ -183,6 +183,8 @@ def classify_path(path: str) -> FileSurface:
         if len(parts) == 2 and (lower_name.endswith(".yaml") or lower_name.endswith(".yml")):
             return FileSurface.INTEGRITY
 
+    if is_reviewer_policy_path(rel):
+        return FileSurface.INTEGRITY
     if name in _GIT_INTEGRITY_BASENAMES:
         return FileSurface.INTEGRITY
     if any(name.startswith(pref) for pref in _GIT_RUNNER_CFG_PREFIXES):
@@ -235,6 +237,17 @@ def is_workflow_or_codeowners_path(path: str) -> bool:
         return False
     lower = rel.lower()
     return lower.startswith(".github/workflows/") or lower == ".github/codeowners"
+
+
+def is_reviewer_policy_path(path: str) -> bool:
+    rel = _git_norm_posix(path)
+    return (
+        PurePosixPath(rel).name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}
+        or rel == ".github/copilot-instructions.md"
+        or (rel.startswith(".github/instructions/") and rel.endswith(".instructions.md"))
+        or rel in {".claude/settings.json", ".claude/settings.local.json", ".mcp.json"}
+        or rel.startswith(".claude/hooks/")
+    )
 
 
 def is_dep_manifest_path(path: str) -> bool:
