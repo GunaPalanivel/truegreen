@@ -86,7 +86,23 @@ def verify_bundles(head, generator):
             print(name, hashlib.sha256(rendered).hexdigest())
 
 
-def verify(plan, generator):
+def check_review(reviews, reviewer_id, author_id, head):
+    """Return the selected human's latest effective approval for this commit."""
+    require(type(reviewer_id) is int and reviewer_id > 0 and reviewer_id != author_id,
+            "select a reviewer other than the PR author")
+    decisions = [
+        row for row in reviews
+        if (row.get("user") or {}).get("id") == reviewer_id
+        and row["state"] not in {"COMMENTED", "PENDING"}
+    ]
+    require(decisions, "no decision from the selected reviewer")
+    latest = max(decisions, key=lambda row: (row["submitted_at"], row["id"]))
+    require(latest["user"]["type"] == "User" and latest["state"] == "APPROVED"
+            and latest["commit_id"] == head, "no current independent approval for this commit")
+    return latest["id"]
+
+
+def verify(plan, generator, reviewer_id=None):
     repo, number = plan["repository"], int(plan["pr"])
     base, head = plan["base"], plan["candidate"]
     run_id = str(UUID(plan["run"]))
@@ -101,7 +117,9 @@ def verify(plan, generator):
         commit = json.loads(read("gh", "api", f"repos/{repo}/git/commits/{merge}"))
         require(commit["tree"]["sha"] == plan["tree"], "merge tree changed")
 
-    current()
+        return pr["user"]["id"]
+
+    author = current()
     require(read("git", "rev-parse", head + "^{tree}").decode().strip() == plan["tree"],
             "candidate tree differs from tested tree")
     info = json.loads(read("chainctl", "checks", "describe", run_id, "-o", "json"))
@@ -121,16 +139,27 @@ def verify(plan, generator):
             "report revision mismatch")
     check_findings(report, plan["changed_tests"])
     verify_bundles(head, generator)
-    current()
-    print(f"Evidence matched {head} on {base}. Presubmit still failed. No approval granted.")
+    require(current() == author, "PR author changed")
+    if reviewer_id is None:
+        print(f"Evidence matched {head} on {base}. Presubmit still failed. No approval granted.")
+        return
+    pages = json.loads(read("gh", "api", "--paginate", "--slurp",
+                            f"repos/{repo}/pulls/{number}/reviews?per_page=100"))
+    review = check_review([row for page in pages for row in page], reviewer_id, author, head)
+    require(current() == author, "PR changed during review verification")
+    print(f"Evidence and independent review matched {head} on {base}. Presubmit still failed.")
+    print(f"https://github.com/{repo}/pull/{number}#pullrequestreview-{review}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("reviewed_generator", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--reviewer-id", type=int, help="trusted GitHub account ID chosen outside the PR")
+    mode.add_argument("--evidence-only", action="store_true", help="skip review lookup for diagnosis")
     args = parser.parse_args()
     try:
-        verify(json.loads(args.manifest.read_bytes()), args.reviewed_generator.read_bytes())
+        verify(json.loads(args.manifest.read_bytes()), args.reviewed_generator.read_bytes(), args.reviewer_id)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(f"Upgrade evidence rejected: {exc}")

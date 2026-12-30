@@ -45,3 +45,33 @@ def test_report_requires_unique_tested_merge():
     for log in [nested, outer + "\n" + outer]:
         with pytest.raises(ValueError):
             select(log, "tested")
+
+
+def test_review_pins_reviewer_commit_and_independence():
+    check = load_verifier()["check_review"]
+    head = "a" * 40
+    review = dict(id=11, user=dict(id=2, type="User"), state="APPROVED",
+                  commit_id=head, submitted_at="2026-12-30T10:00:00Z")
+    assert check([review], 2, 1, head) == 11
+    for reviewer, author, rows in [
+        (2, 1, []), (2, 2, [review]), (3, 1, [review]),
+        (2, 1, [dict(review, commit_id="b" * 40)]),
+        (2, 1, [dict(review, user=dict(id=2, type="Bot"))]),
+        (2, 1, [dict(review, state="DISMISSED")]),
+        (2, 1, [dict(review, state="COMMENTED")]),
+    ]:
+        with pytest.raises(ValueError):
+            check(rows, reviewer, author, head)
+
+
+def test_review_uses_latest_decision():
+    verifier = load_verifier()
+    check = verifier["check_review"]
+    head = "a" * 40
+    original = dict(id=20, user=dict(id=9, type="User"), state="APPROVED",
+                    commit_id=head, submitted_at="2026-12-30T10:00:00Z")
+    later = dict(original, id=10, submitted_at="2026-12-30T10:05:00Z")
+    for state in ("CHANGES_REQUESTED", "DISMISSED"):
+        with pytest.raises(ValueError):
+            check([dict(later, state=state), original], 9, 1, head)
+    assert check([original, dict(later, state="COMMENTED")], 9, 1, head) == 20
