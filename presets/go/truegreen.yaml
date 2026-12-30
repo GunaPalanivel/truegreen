@@ -4624,6 +4624,7 @@ checks:
 
           # --- truegreen/adapters/base.py ---
           _BASE_DID_NOT_RAISE_RE = re.compile(r"\bDID NOT RAISE\b")
+          _BASE_JUNIT_ASSERTION_MESSAGE_RE = re.compile(r"^(?:AssertionError\b|assert\s)")
           _BASE_ESM_MISSING_EXPORT_RE = re.compile(
               r"The requested module ['\"]([^'\"]+)['\"] does not provide an export named ['\"]([^'\"]+)['\"]"
           )
@@ -5061,7 +5062,12 @@ checks:
                           for part in (fail_msg_attr, (fail_el.text or "").strip())
                           if part
                       )
-                      fk, sym = classify_failure_kind(raw_msg)
+                      # Pytest includes source excerpts and asserted values in the failure body.
+                      # A quoted runner diagnostic there does not change the assertion's kind.
+                      if _BASE_JUNIT_ASSERTION_MESSAGE_RE.match(fail_msg_attr):
+                          fk, sym = FailureKind.ASSERTION, None
+                      else:
+                          fk, sym = classify_failure_kind(raw_msg)
                       status = "failed"
                   elif skip_el is not None:
                       skip_msg = (skip_el.attrib.get("message") or "").strip()
@@ -5254,6 +5260,11 @@ checks:
                   tid, scope, rel, _ = case_info(tc)
                   if scope == "module":
                       try:
+          CHECKMATE_EOF
+      - name: load-4
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           tc.debug()
                       except Exception:
                           errors.append(f"{tid}: {traceback.format_exc()}")
@@ -5266,11 +5277,6 @@ checks:
           filtered: list[unittest.TestCase] = []
           for tc in cases:
               tid, scope, rel, _ = case_info(tc)
-          CHECKMATE_EOF
-      - name: load-4
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               if matches_targets(tid, scope, rel, targets):
                   filtered.append(tc)
 
@@ -6969,6 +6975,11 @@ checks:
                                   test_id=f"<{tool}>",
                                   scope="module",
                                   status="error",
+          CHECKMATE_EOF
+      - name: load-5
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                   failure_kind=fk if fk != FailureKind.OTHER else FailureKind.INFRA,
                                   message=msg,
                                   missing_symbol=sym,
@@ -6983,11 +6994,6 @@ checks:
                               pass
 
               def run(
-          CHECKMATE_EOF
-      - name: load-5
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   self,
                   wt_dir: Path,
                   env: Mapping[str, str],
@@ -8582,6 +8588,11 @@ checks:
                                       Violation(
                                           verdict=Verdict.ERROR_HARNESS,
                                           cell="2",
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                           title=f"Cell 2 harness error ({adapter.name})",
                                           message=res.message or f"Infra error in {res.test_id}",
                                           file=res.file,
@@ -8590,11 +8601,6 @@ checks:
                                           downgraded_by_label=False,
                                       )
                                   )
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                               elif res.test_id in base_pass_set or base_test_id(
                                   res.test_id, adapter.name
                               ) in {base_test_id(x, adapter.name) for x in base_pass_set}:

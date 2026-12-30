@@ -1,0 +1,84 @@
+# Verification
+
+## Hosted checks
+
+The [first hosted demo](https://github.com/GunaPalanivel/truegreen-demo/pull/1) shows the [discount regression blocked](https://github.com/GunaPalanivel/truegreen-demo/runs/161763557455) and the [corrected commit passed](https://github.com/GunaPalanivel/truegreen-demo/runs/161764222234). The Check bundle was split into six load steps so the guest could start it within the command argument size limit.
+
+The hosted rows below ran on [truegreen-demo#2](https://github.com/GunaPalanivel/truegreen-demo/pull/2) against base `14c51f6e6ccd73c0f581fe32914edcab1b7ad8bf`. The check file stayed the same across the three candidate commits.
+
+| Candidate | What the PR changed | Chainguard result |
+| --- | --- | --- |
+| `9ddaf15` | Stopped applying discounts and changed the expectations to match | [Exit 1, behavior drift in two base tests](https://github.com/GunaPalanivel/truegreen-demo/runs/162413222021) |
+| `8fc5575` | Added a Java file without configuring a Java test command | [Exit 2, inconclusive](https://github.com/GunaPalanivel/truegreen-demo/runs/162414319955) |
+| `7897a9a` | Removed the unsupported file and added a discount boundary test | [Exit 0, pass](https://github.com/GunaPalanivel/truegreen-demo/runs/162415147061) |
+
+The checker also ran against its own changes. [truegreen#2](https://github.com/GunaPalanivel/truegreen/runs/162417697590) returned `HARNESS_ERROR` when Cell 3 tested a base revision without `Verdict.INCONCLUSIVE`. The same report records changes to existing tests and the protected Check file.
+
+On [truegreen#3](https://github.com/GunaPalanivel/truegreen/pull/3), all six bundle load steps passed. The [runner exited 2](https://github.com/GunaPalanivel/truegreen/runs/162822381020). The guest reported `HARNESS_ERROR` in Cell 3 and a separate `HARNESS_INTEGRITY_VIOLATION` for the edited check file in Cell 4. The parser read a Node diagnostic quoted in a pytest assertion's source excerpt as a missing export. The repair gives the explicit assertion in the JUnit failure message precedence over the source excerpt.
+
+Readers with Chainguard organization access can retrieve the original guest report by run ID.
+
+```sh
+chainctl checks logs 04dd1f3f-b8db-4936-aa3c-a25ea083ba53 \
+  --check maker-checker --grep CHECKMATE_REPORT_JSON -o json
+```
+
+## Replay a commit pair
+
+Use a checkout of truegreen and a separate clone of the repo under test. This runs the checked-out Python source with the same committed input pair as the hosted check. Use a disposable environment and install the downstream runner first.
+
+```sh
+git clone https://github.com/GunaPalanivel/truegreen-demo.git ../truegreen-demo
+
+CHAINGUARD_BASE_REVISION=14c51f6e6ccd73c0f581fe32914edcab1b7ad8bf \
+CHECKMATE_HEAD_REF=9ddaf15 CHECKMATE_PR_LABELS= PYTHONPATH=src \
+python -m truegreen --repo ../truegreen-demo
+```
+
+Read the exit code and the `CHECKMATE_REPORT_JSON` line. Repeat with `8fc5575` and `7897a9a`. The supported regression should pass and the unsupported file should return exit 2. To exercise the generated bundles directly, run the preset suite below.
+
+In PowerShell, set the same variables before invoking the CLI.
+
+```powershell
+$env:CHAINGUARD_BASE_REVISION = '14c51f6e6ccd73c0f581fe32914edcab1b7ad8bf'
+$env:CHECKMATE_HEAD_REF = '9ddaf15'
+$env:CHECKMATE_PR_LABELS = ''
+$env:PYTHONPATH = 'src'
+python -m truegreen --repo ../truegreen-demo
+$LASTEXITCODE
+```
+
+## Offline runs
+
+The regenerated bundles ran in a Wolfi container with `--network none`. The demo replay reproduced exits `1`, `2`, and `0` for the three hosted input pairs above.
+
+The full replay of the original truegreen#3 bundle on this host reproduced the false missing-export finding and hit the 180-second pytest limit in Cells 1, 2, and 4. A focused replay kept the original commit pair (`8849c1b` to `3db383e`) and ran only the affected test and a passing neighbor. With the same inputs, the original bundle returned `HARNESS_ERROR` (exit 2). Commit `1a6dd74` passed Cell 3 and returned `HARNESS_INTEGRITY_VIOLATION` (exit 1) for the protected Check edit. Cell 4 ran two passing tests.
+
+To reproduce the focused comparison from source, clone the historical inputs and run this command from the chosen checker revision. Use `3db383e` for the original checker and `1a6dd74` for the repair.
+
+```sh
+git clone https://github.com/GunaPalanivel/truegreen.git ../truegreen-history
+
+CHAINGUARD_BASE_REVISION=8849c1b CHECKMATE_HEAD_REF=3db383e \
+CHECKMATE_RUNNER=cmd CHECKMATE_PR_LABELS= CHECKMATE_JUNIT_PATH=focused.xml \
+CHECKMATE_TEST_CMD='python3.13 -m pytest --junitxml=focused.xml -q tests/test_adapters.py -k "test_classify_failure_kind_node_esm_and_multiline_tap_typeerror or test_parse_junit_xml_cases_and_module_collection_error"' \
+PYTHONPATH=src python3.13 -m truegreen --repo ../truegreen-history
+```
+
+| Upstream change | Candidate | Outcome |
+| --- | --- | --- |
+| [google/uuid#172](https://github.com/google/uuid/pull/172), add UUIDv6 from a custom time | `2d3c2a9` | `PASS_NEW_API`, exit 0. The added test failed against the base. |
+| [google/uuid#156](https://github.com/google/uuid/pull/156), comment typo fixes | `b5b9aeb` | `PASS`, exit 0. The tests passed against both revisions. |
+| [node-test-mocha-reporter#1](https://github.com/gordey4doronin/node-test-mocha-reporter/pull/1), report skipped suites as pending | `3131092` | Candidate tests passed. The default policy blocked the changed output and renamed test. Replaying with `spec-change` recorded both findings as warnings and passed. |
+
+## Test suites
+
+| Suite | What to inspect |
+| --- | --- |
+| `python -m pytest tests/test_adapters.py -q` | Actual pytest, Go and Node output parsing, including a genuine missing-symbol control for the JUnit regression. |
+| `python -m pytest tests/test_preset_cleanroom.py -q` | Go, Node and single-file Python preset execution in temporary repos. |
+| `python -m pytest tests/test_calibration.py -q -s` | Synthetic calibration. The 24-case corpus includes 20 adversarial cases and four benign controls. |
+| `python -m pytest tests/test_heldout_eval.py -q -s` | Nineteen frozen scenarios, including nine attacks, eight benign controls and two unsupported or unavailable cases. |
+| `python -m pytest -q -ra` | Full repository suite. Check the skip report for the runtimes present. |
+
+The [previous README](https://github.com/GunaPalanivel/truegreen/blob/88ddeedf0db440657c195cbdb2f2732fc86c38ae/README.md) records historical calibration and comparison tables, cloud rehearsals, and timing. The 24-case calibration missed four hardcoding cases. Those are fixture results and do not establish detection rates on arbitrary PRs.

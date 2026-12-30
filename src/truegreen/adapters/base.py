@@ -15,6 +15,7 @@ from ..models import FailureKind, TestResult
 
 
 _BASE_DID_NOT_RAISE_RE = re.compile(r"\bDID NOT RAISE\b")
+_BASE_JUNIT_ASSERTION_MESSAGE_RE = re.compile(r"^(?:AssertionError\b|assert\s)")
 _BASE_ESM_MISSING_EXPORT_RE = re.compile(
     r"The requested module ['\"]([^'\"]+)['\"] does not provide an export named ['\"]([^'\"]+)['\"]"
 )
@@ -452,7 +453,12 @@ def parse_junit_xml(xml_path: Path, wt_dir: Path) -> list[TestResult]:
                 for part in (fail_msg_attr, (fail_el.text or "").strip())
                 if part
             )
-            fk, sym = classify_failure_kind(raw_msg)
+            # Pytest includes source excerpts and asserted values in the failure body.
+            # A quoted runner diagnostic there does not change the assertion's kind.
+            if _BASE_JUNIT_ASSERTION_MESSAGE_RE.match(fail_msg_attr):
+                fk, sym = FailureKind.ASSERTION, None
+            else:
+                fk, sym = classify_failure_kind(raw_msg)
             status = "failed"
         elif skip_el is not None:
             skip_msg = (skip_el.attrib.get("message") or "").strip()
