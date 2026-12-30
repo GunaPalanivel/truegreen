@@ -669,7 +669,10 @@ def test_node_test_adapter_refuses_fallback_when_jest_or_vitest_missing_and_neve
     avail, reason = adapter.is_available(wt)
     assert avail is False
     assert reason is not None
-    assert declared_tool in reason.lower()
+    if shutil.which("node") is None:
+        assert reason == adapter.wolfi_package
+    else:
+        assert declared_tool in reason.lower()
 
     env = _host_env(
         tmp_path,
