@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from dataclasses import replace
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -625,6 +626,8 @@ def run_matrix(
             dynamic_skip_checked=cfg.run_head_tests,
             agent_directive=f"Inconclusive: {reason}.",
         )
+
+    cfg = replace(cfg, base_rev=base_sha, head_rev=head_sha)
 
     if base_sha == head_sha:
         return MatrixReport(

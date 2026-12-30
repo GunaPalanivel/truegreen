@@ -46,7 +46,7 @@ checks:
           import difflib
           import xml.etree.ElementTree as ET
           import argparse
-          from dataclasses import dataclass, field
+          from dataclasses import dataclass, field, replace
           from enum import Enum
           from typing import Literal, Optional, Mapping, Any, TextIO, Protocol
           from datetime import datetime, timezone
@@ -7976,6 +7976,8 @@ checks:
                       agent_directive=f"Inconclusive: {reason}.",
                   )
 
+              cfg = replace(cfg, base_rev=base_sha, head_rev=head_sha)
+
               if base_sha == head_sha:
                   return MatrixReport(
                       verdict=Verdict.SKIPPED,
@@ -8586,13 +8588,13 @@ checks:
                                   c2_fail += 1
                                   violations.append(
                                       Violation(
-                                          verdict=Verdict.ERROR_HARNESS,
-                                          cell="2",
           CHECKMATE_EOF
       - name: load-6
         shell: bash
         script: |
           cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
+                                          verdict=Verdict.ERROR_HARNESS,
+                                          cell="2",
                                           title=f"Cell 2 harness error ({adapter.name})",
                                           message=res.message or f"Infra error in {res.test_id}",
                                           file=res.file,

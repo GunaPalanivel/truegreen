@@ -37,6 +37,8 @@ The Python presets include Python 3.13 and pytest. The Go preset adds Go and the
 
 Exit `0` means pass or skip. Read the verdict to tell them apart. Equal revisions and confirmed docs-only diffs can skip. Exit `1` means a policy or behavior finding. Exit `2` means an inconclusive result or a harness error. The output includes a check summary, file annotations when available, and a `CHECKMATE_REPORT_JSON` line in the log.
 
+When both revisions resolve, TrueGreen pins their commit IDs before diffing or running tests. The report uses those IDs even if a branch moves during the run.
+
 The default runner detects pytest, unittest, Go, Vitest, Jest, or Node's built-in test runner. Set `CHECKMATE_TEST_CMD` for a custom command. Use `CHECKMATE_JUNIT_PATH` to read JUnit XML from that command. Unresolved commits, missing runtimes, unsupported source changes, and code changes with no supported suite can produce exit `2`.
 
 The Go runner includes executable examples in its test inventory. Removing an example is checked in the same way as removing a passing test.
