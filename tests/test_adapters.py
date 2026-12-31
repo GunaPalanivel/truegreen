@@ -467,7 +467,11 @@ def test_go_inventory_includes_executed_examples(tmp_path: Path) -> None:
         },
     )
     example_ids = {".::ExampleAdd", ".::ExampleAdd_negative"}
-    results = adapter.run(wt, env, timeout=60)
+    from truegreen.config import compute_cell_timeout
+
+    # A cold Go cache includes compilation of the standard library.
+    results = adapter.run(wt, env, timeout=compute_cell_timeout(None, 4))
+    assert not [r for r in results if r.failure_kind == FailureKind.INFRA], results
     assert example_ids <= {r.test_id for r in results if r.status == "passed"}
 
     collected, err = adapter.collect_test_ids(wt, env, timeout=60)

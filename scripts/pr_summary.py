@@ -118,9 +118,13 @@ def evidence(repo, pr, uid, attempt):
     require(excerpt["text"].startswith(prefix), "missing report marker")
     report = parse_report(excerpt["text"][len(prefix):])
     verdict = report["verdict"]
+    # Successful protobuf responses omit the default integer value.
+    code = job.get("exitCode", 0 if job.get("outcome") == "OUTCOME_PASSED" else None)
+    require(type(code) is int and job.get("outcome") ==
+            ("OUTCOME_PASSED" if code == 0 else "OUTCOME_FAILED"), "inconsistent job outcome")
     require(report["base_rev"] == base and report["head_rev"] == merge
             and report["approval"]["candidate_rev"] == head
-            and type(report["exit_code"]) is int and report["exit_code"] == int(job["exitCode"])
+            and type(report["exit_code"]) is int and report["exit_code"] == code
             and verdict in VERDICTS.get(report["exit_code"], set()), "inconsistent report")
     omissions = "The report did not specify an omission count."
     if "violations_truncated_count" in report:
@@ -143,12 +147,26 @@ def evidence(repo, pr, uid, attempt):
                 "stale PR or unsupported fork")
         return int(check["id"])
 
+    path = workflow["checkFiles"]["maker-checker"]
+    require(path in (".chainguard/ci/truegreen.yaml", ".chainguard/truegreen.yaml"),
+            "unknown preset path")
+    def preset(rev):
+        item = github(f"repos/{repo}/contents/{path}?ref={rev}")
+        require(item["type"] == "file" and re.fullmatch("[a-f0-9]{40}", item["sha"]),
+                "invalid preset")
+        return item["sha"]
+
+    blob = preset(base)
+    require(blob == preset(head), "changed preset")
+    skipped = [cell["cell"] for cell in report.get("cells", []) if cell["status"] == "SKIPPED"]
+    require(all(key in ("1", "2", "2b", "3", "4") for key in skipped), "invalid cell")
+    scope = "Skipped cells " + ", ".join(skipped) + ". " if skipped else ""
     check_id = current()
     body = (f"{MARKER}\n### TrueGreen advisory\n\n"
             f"The guest reported `{verdict}` for [this presubmit](https://github.com/{repo}/runs/{check_id}). "
-            f"{omissions}\n\n"
+            f"{scope}{omissions}\n\n"
             f"Base `{base}` | Candidate `{head}` | Tested merge `{merge}`\n\n"
-            f"Run `{uid}` Ãƒâ€šÃ‚Â· Attempt {attempt}. This summary grants no approval.")
+            f"Preset blob `{blob}` | Run `{uid}` | Attempt {attempt}. This summary grants no approval.")
     return body, current, report
 
 

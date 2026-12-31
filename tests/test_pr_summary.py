@@ -63,8 +63,9 @@ def test_preview_checks_hosted_run_and_refuses_stale_head(monkeypatch):
     run = dict(name=run_name, sourceContext=source, phase="DONE", githubMergeTree=tree,
                trustedRevision=base, githubHeadRevision=head)
     job = dict(name="maker-checker", phase="DONE", currentAttempt=dict(number=1),
-               logDigest="sha256:" + "e"*64, exitCode=1)
-    workflow = dict(name=run_name + "/workflowRuns/id", workflow="truegreen", jobs=[job])
+               logDigest="sha256:" + "e"*64, exitCode=1, outcome="OUTCOME_FAILED")
+    workflow = dict(name=run_name + "/workflowRuns/id", workflow="truegreen", jobs=[job],
+                    checkFiles={"maker-checker": ".chainguard/ci/truegreen.yaml"})
     report = dict(base_rev=base, head_rev=merge, approval=dict(candidate_rev=head),
                   verdict="BEHAVIOR_DRIFT", exit_code=1, violations=[{"message": "@owner"}])
     envelope = dict(workflow_run=workflow["name"], workflow="truegreen", check=job["name"],
@@ -80,6 +81,8 @@ def test_preview_checks_hosted_run_and_refuses_stale_head(monkeypatch):
     pull = dict(state="open", base=dict(sha=base), head=dict(sha=head, repo=dict(full_name=repo)))
 
     def github(path):
+        if "/contents/.chainguard/ci/truegreen.yaml?ref=" in path:
+            return dict(sha="e"*40, type="file")
         if path.endswith("/pulls/7"):
             return pull
         check = dict(id=42, name=module["CHECK"], app=dict(id=module["APP"]), head_sha=head,
@@ -98,6 +101,17 @@ def test_preview_checks_hosted_run_and_refuses_stale_head(monkeypatch):
             patch.setitem(target, field, value)
             with pytest.raises(ValueError):
                 summary(repo, 7, uid, 1)
+    job.pop("exitCode")
+    with pytest.raises(ValueError):
+        summary(repo, 7, uid, 1)
+    job["outcome"] = "OUTCOME_PASSED"
+    report.update(verdict="PASS", exit_code=0, violations=[], cells=[dict(cell="3", status="SKIPPED")])
+    body, current = summary(repo, 7, uid, 1)
+    assert "e"*40 in body and "Skipped cells" in body and "3" in body
+    job["outcome"] = "OUTCOME_FAILED"
+    with pytest.raises(ValueError):
+        summary(repo, 7, uid, 1)
+    job["outcome"] = "OUTCOME_PASSED"
     pull["head"]["sha"] = "f"*40
     with pytest.raises(ValueError, match="stale"):
         current()

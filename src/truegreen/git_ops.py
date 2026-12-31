@@ -175,7 +175,7 @@ def classify_path(path: str) -> FileSurface:
         return FileSurface.OTHER
 
     # 1. INTEGRITY (highest precedence)
-    if rel == ".chainguard/truegreen-approval.json":
+    if rel in {".chainguard/truegreen-approval.json", ".chainguard/truegreen_contract.py"}:
         return FileSurface.INTEGRITY
     if parts[0] == ".chainguard":
         if len(parts) >= 2 and parts[1] == "ci":

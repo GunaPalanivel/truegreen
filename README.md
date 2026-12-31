@@ -92,6 +92,35 @@ Reviewer-policy protection covers `REVIEW.md`, CodeRabbit YAML, Copilot review i
 | `TMPDIR` | Scratch path. The supplied presets use `/var/tmp`. |
 | `CG_DEADLINE` | Optional deadline for budgeting test subprocess time. |
 
+## Protect a behavior across pull requests
+
+A test can lose an assertion before a later change breaks the behavior. To cover that gap, install an optional `.chainguard/truegreen_contract.py` on the protected base alongside the preset. For example, this probe checks the public color sequence in Colorama.
+
+```python
+def verify():
+    from colorama import Fore
+    return Fore.RED == "\033[31m"
+```
+
+Run the checker only in an isolated workspace without secrets. The same trusted file runs against the base and the candidate before their test suites. It executes repository code with the check's Python interpreter. Only the checkout and its `src/` directory are added to the import path. Keep the file under 32 KiB, use mode 100644 and finish within ten seconds per revision. Output is discarded.
+
+A true baseline and false candidate block with `CONTRACT_BREAK`. A false baseline, exception, timeout or invalid result is a harness error. A candidate cannot authorize a contract edit with a label. Maintain the file through the same protected process as the check configuration. Without the file, TrueGreen has no independent memory of earlier expectations.
+
+## Measure one weakened assertion
+
+Run [probe_mutation.py](scripts/probe_mutation.py) offline from a disposable downstream checkout. Supply a base commit, a revision changing one Python test file and a separate revision changing one Python source file from that base. The last argument selects one pytest test.
+
+```sh
+python -I /trusted/scripts/probe_mutation.py BASE CANDIDATE FAULT tests/test_cart.py::test_discount
+```
+
+The probe runs the original test on clean and faulty code, then the edited test on both. Exit 1 means only the original test caught the fault. Exit 0 means both caught it. Exit 2 means the comparison was inconclusive. This diagnostic is separate from the default check.
+
+## Custom Rust and Java checks
+
+Use the [itoa test command](examples/commands/itoa.sh) with Rust 1.95 and a C linker, or the [Commons Lang BitField command](examples/commands/bitfield.sh) with JDK 21. Put the script outside the tested checkout. Set `CHECKMATE_RUNNER=cmd` and `CHECKMATE_TEST_CMD="sh /trusted/examples/commands/itoa.sh"` or substitute `bitfield.sh`. Run the CLI with both revisions available. These repository-specific commands report one aggregate result. They provide neither automatic language discovery nor a per-test reverse comparison.
+
+
 ## Run locally
 
 Run the following from this checkout with Python 3.13 or later and pytest installed. Install Go and Node to exercise their adapters. The last command compares committed revisions and uses `origin/main` as the base. Choose a different base to review another commit pair.

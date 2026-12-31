@@ -925,7 +925,7 @@ checks:
                   return FileSurface.OTHER
 
               # 1. INTEGRITY (highest precedence)
-              if rel == ".chainguard/truegreen-approval.json":
+              if rel in {".chainguard/truegreen-approval.json", ".chainguard/truegreen_contract.py"}:
                   return FileSurface.INTEGRITY
               if parts[0] == ".chainguard":
                   if len(parts) >= 2 and parts[1] == "ci":
@@ -1843,14 +1843,14 @@ checks:
 
               spans: list[tuple[int, int, str]] = []
               for node in tree.body:
-                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
-                      "test_"
-                  ):
           CHECKMATE_EOF
       - name: load-2
         shell: bash
         script: |
           cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
+                      "test_"
+                  ):
                       start = min(
                           [node.lineno, *(d.lineno for d in node.decorator_list)]
                       )
@@ -3609,13 +3609,13 @@ checks:
                       violations.extend(
                           _int_check_package_json(base_path, head_path, rel, cf.status, spec_override)
                       )
-                  elif name in {"setup.cfg", "pytest.ini", "tox.ini"}:
-                      violations.extend(
           CHECKMATE_EOF
       - name: load-3
         shell: bash
         script: |
           cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
+                  elif name in {"setup.cfg", "pytest.ini", "tox.ini"}:
+                      violations.extend(
                           _int_check_ini_file(base_path, head_path, rel, cf.status, spec_override)
                       )
                   elif name == "conftest.py":
@@ -5158,16 +5158,16 @@ checks:
                           rest = rest.split("[", 1)[0]
                           return f"{path_part}{first_sep}{rest}"
                   elif "[" in test_id and test_id.endswith("]") and " " not in test_id.split("[", 1)[0]:
-                      return test_id.split("[", 1)[0]
-
-              head, sep, leaf = test_id.rpartition("::")
-              if not sep:
-                  head = ""
           CHECKMATE_EOF
       - name: load-4
         shell: bash
         script: |
           cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
+                      return test_id.split("[", 1)[0]
+
+              head, sep, leaf = test_id.rpartition("::")
+              if not sep:
+                  head = ""
                   leaf = test_id
 
               if rname == "go" or (
@@ -6853,15 +6853,15 @@ checks:
           def _node_find_executable(env: Mapping[str, str] | None) -> Optional[str]:
               if env is not None and "PATH" in env:
                   path_val = env["PATH"]
-                  if not path_val:
-                      return None
-                  return shutil.which("node", path=path_val)
-              return shutil.which("node")
           CHECKMATE_EOF
       - name: load-5
         shell: bash
         script: |
           cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
+                  if not path_val:
+                      return None
+                  return shutil.which("node", path=path_val)
+              return shutil.which("node")
 
 
           def _node_is_test_rel_path(rel_posix: str) -> bool:
@@ -8323,7 +8323,7 @@ checks:
               if verdict == Verdict.PASS:
                   if any(v.downgraded_by_label for v in violations):
                       return "Passed with protected-base approval for this candidate; review downgraded warnings."
-                  return "All 2x2 matrix checks passed."
+                  return "The executed checks passed."
               if verdict == Verdict.PASS_NEW_API:
                   return "Passed; new API surface tests verified against HEAD declarations."
               if verdict == Verdict.ERROR_HARNESS:
@@ -8331,6 +8331,60 @@ checks:
               active_titles = [v.title for v in violations if not v.downgraded_by_label][:3]
               summary = "; ".join(active_titles) if active_titles else verdict.value
               return f"Blocked ({verdict.value}): {summary}"
+
+
+          _CONTRACT_PATH = ".chainguard/truegreen_contract.py"
+          _CONTRACT_RUNNER = """
+          import sys
+          from pathlib import Path
+          source = sys.stdin.buffer.read()
+          sys.path[:0] = [str(Path.cwd()), str(Path.cwd() / 'src')]
+          namespace = {"__name__": "truegreen_contract"}
+          exec(compile(source, ".chainguard/truegreen_contract.py", "exec"), namespace)
+          result = namespace["verify"]()
+          if type(result) is not bool:
+              raise TypeError("verify must return a bool")
+          raise SystemExit(41 if result else 42)
+          """
+
+
+          def _mat_contract(cfg: TruegreenConfig, env: Mapping[str, str], base: Path, head: Path,
+                            notices: list[Notice]) -> Violation | None:
+              """Run the same protected probe on both exports, before downstream tests."""
+              child = build_child_env(env, cfg.tmp_root)
+              cell = "1"
+              try:
+                  def git(*args: str) -> bytes:
+                      return subprocess.check_output(
+                          ["git", *args], cwd=cfg.repo_root, env=child, timeout=10,
+                          stderr=subprocess.DEVNULL,
+                      )
+
+                  entry = git("ls-tree", "-l", cfg.base_rev, "--", _CONTRACT_PATH)
+                  if not entry:
+                      return None
+                  if not entry.startswith(b"100644 blob ") or int(entry.split()[3]) > 32768:
+                      raise ValueError("expected a regular file up to 32 KiB")
+                  source = git("cat-file", "blob", entry.split()[2].decode("ascii"))
+                  for cell, root in (("1", base), ("2", head)):
+                      proc = subprocess.run(
+                          [sys.executable, "-I", "-B", "-c", _CONTRACT_RUNNER],
+                          cwd=root, env=child, input=source, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, timeout=10, check=False,
+                      )
+                      if proc.returncode == 42 and cell == "2":
+                          return Violation(Verdict.FAIL_CONTRACT_BREAK, "2", "Protected contract failed",
+                                           "verify() returned True on the base and False on the candidate.",
+                                           file=_CONTRACT_PATH)
+                      if proc.returncode != 41:
+                          raise ValueError("baseline failed or probe did not return a boolean")
+                  notices.append(Notice("notice", "Protected contract passed",
+                                        "verify() returned True on both revisions.", file=_CONTRACT_PATH))
+              except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                  return Violation(Verdict.ERROR_HARNESS, cell, "Protected contract could not verify behavior",
+                                   f"Cell {cell}: {type(exc).__name__}. Run a silent verify() returning a boolean "
+                                   "within 10 seconds on both revisions.", file=_CONTRACT_PATH)
+              return None
 
 
           def run_matrix(
@@ -8488,6 +8542,11 @@ checks:
                       approval=approval,
                       notices=notices,
                       verdict_reason="Confirmed docs/non-code-only diff with valid revisions.",
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                       dynamic_skip_checked=cfg.run_head_tests,
                       agent_directive="Docs/other-only diff; skipping Truegreen matrix.",
                   )
@@ -8564,11 +8623,6 @@ checks:
                           downgraded_by_label=False,
                       )
                       return MatrixReport(
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           verdict=Verdict.ERROR_HARNESS,
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
@@ -8784,6 +8838,10 @@ checks:
                           agent_directive=f"Inconclusive: {msg}",
                       )
 
+                  contract = _mat_contract(cfg, eff_env, wt_base, wt_head, notices)
+                  if contract:
+                      violations.append(contract)
+
                   # --- Cell 1: BASE x BASE ---
                   c1_timeout = compute_cell_timeout(cfg.deadline_epoch, 4)
                   adapter_base_pass: dict[str, set[str]] = {a.name: set() for a in available_adapters}
@@ -8791,7 +8849,7 @@ checks:
                   c1_pass = 0
                   c1_fail = 0
                   c1_skip = 0
-                  c1_error = False
+                  c1_error = contract is not None and contract.cell == "1"
                   c1_ids: list[str] = []
 
                   for adapter in available_adapters:
@@ -9009,7 +9067,7 @@ checks:
                   c2_pass = 0
                   c2_fail = 0
                   c2_skip = 0
-                  c2_had_error = False
+                  c2_had_error = contract is not None and contract.cell == "2" and contract.verdict == Verdict.ERROR_HARNESS
                   c2_ids: list[str] = []
                   c2_excluded: list[str] = []
 
@@ -9224,9 +9282,10 @@ checks:
                               cell="3",
                               status="SKIPPED",
                               detail=(
-                                  "Non-executable or empty SRC diff"
-                                  if not exec_src_diff
-                                  else "No new or modified TEST functions"
+                                  "No per-test comparison for the custom command"
+                                  if has_custom_cmd and not cfg.junit_path
+                                  else "No executable source change" if not exec_src_diff
+                                  else "No new or modified test functions"
                               ),
                           )
                       )
@@ -9552,12 +9611,13 @@ checks:
                               status=(
                                   "ERROR"
                                   if c3_error
-                                  else ("FAIL" if c3_violation else "PASS")
+                                  else "FAIL" if c3_violation else "PASS" if c3_pass + c3_fail else "SKIPPED"
                               ),
                               passed=c3_pass,
                               failed=c3_fail,
                               skipped=c3_skip,
-                              detail="BASE src x HEAD new/modified test buckets",
+                              detail=("BASE src x HEAD new/modified test buckets" if c3_pass + c3_fail
+                                      else "No changed tests executed against the original code"),
                               observed_test_ids=c3_ids,
                               selected_targets=c3_targets,
                           )
@@ -9738,6 +9798,9 @@ checks:
                           "No changed tests to run against the original code. "
                           f"Check a boundary case for {src_paths[0]} against its documented behavior."
                       )
+                  for cell in cells:
+                      if cell.status == "SKIPPED":
+                          directive = directive.rstrip(".") + f". Cell {cell.cell} skipped ({cell.detail})."
                   return MatrixReport(
                       verdict=verdict,
                       exit_code=exit_code,

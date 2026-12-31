@@ -1550,3 +1550,44 @@ def test_source_only_pass_explains_the_missing_comparison(tmp_path, bundled_runn
     assert result.report["verdict"] == "PASS"
     assert "No changed tests" in result.report["verdict_reason"]
     assert "labels.py" in result.report["verdict_reason"]
+
+
+def test_protected_contract_outlives_weak_assertion(tmp_path, bundled_runner):
+    repo, base, head = _create_repo_base_head(tmp_path, {
+        "cart.py": _BASE_CART_PY,
+        "test_cart.py": _BASE_TEST_CART_PY.replace("== 90", "> 0"),
+        ".chainguard/truegreen_contract.py":
+            "from cart import calc_total\ndef verify(): return calc_total(100, 10) == 90\n",
+    }, {"cart.py": _BASE_CART_PY.replace("price - discount", "price")})
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "CONTRACT_BREAK"
+    assert result.report["head_rev"] == head
+    assert result.report["cells"][3]["status"] == "SKIPPED"
+
+
+def test_report_test_only_scope(tmp_path, bundled_runner):
+    repo, base, _ = _create_repo_base_head(tmp_path, {
+        "cart.py": _BASE_CART_PY, "test_cart.py": _BASE_TEST_CART_PY,
+    }, {"test_cart.py": _BASE_TEST_CART_PY.replace("== 90", "== (90)")})
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "PASS"
+    assert "Cell 3 skipped" in result.report["verdict_reason"]
+
+
+def test_invalid_contract_baseline_cannot_pass(tmp_path, bundled_runner):
+    repo, base, _ = _create_repo_base_head(tmp_path, {
+        "cart.py": _BASE_CART_PY, "test_cart.py": _BASE_TEST_CART_PY,
+        ".chainguard/truegreen_contract.py": "def verify(): return False\n",
+    }, {"cart.py": _BASE_CART_PY + "rate = 1\n"})
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["exit_code"] == 2
+
+
+def test_candidate_cannot_replace_contract(tmp_path, bundled_runner):
+    path = ".chainguard/truegreen_contract.py"
+    repo, base, _ = _create_repo_base_head(tmp_path, {
+        "cart.py": _BASE_CART_PY, "test_cart.py": _BASE_TEST_CART_PY,
+        path: "def verify(): return True\n",
+    }, {path: "def verify(): return False\n"})
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "HARNESS_INTEGRITY_VIOLATION"
