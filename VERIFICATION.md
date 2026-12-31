@@ -154,6 +154,12 @@ In an offline replay of [MarkupSafe 3.0.2](https://github.com/pallets/markupsafe
 
 A separate replay of the [historical whitespace regression](https://github.com/pallets/markupsafe/pull/413) passed all 36 active tests. TrueGreen missed it. The [later upstream test](https://github.com/pallets/markupsafe/pull/418) failed on the regression and passed on the repair. Adding that test to the base in a separate control let TrueGreen catch the change. Only the control had that coverage.
 
+### Go and Node fork replays
+
+In [Docker go-units](https://github.com/GunaPalanivel/go-units/pull/1), we reapplied the [reverted threshold](https://github.com/docker/go-units/commit/2d3bf9345579283aa6711d362a19f6cf222e3924). All 24 candidate tests passed. [The original test failed](https://github.com/GunaPalanivel/go-units/runs/164082524590) at 46 and 59 minutes. The reverse check also flagged the changed test as a rubber stamp. That secondary warning was incorrect. The test distinguishes the two implementations. [The repair](https://github.com/GunaPalanivel/go-units/runs/164084739489) passed both suites.
+
+In [filesize.js](https://github.com/GunaPalanivel/filesize.js/pull/1), restoring the source and tests from before [the upstream fix](https://github.com/avoidwork/filesize.js/pull/499) formatted 1005 bytes as 1 kB instead of 1.01 kB. [The check](https://github.com/GunaPalanivel/filesize.js/runs/164082557121) reported two missing tests and one original failure. [The repair](https://github.com/GunaPalanivel/filesize.js/runs/164084725451) passed 329 tests. The default Node command also runs a benchmark file outside the unit suite.
+
 ### Hosted MarkupSafe fork
 
 We copied the Python preset into a [fork of MarkupSafe](https://github.com/GunaPalanivel/markupsafe/pull/1). The [historical replay](https://github.com/GunaPalanivel/markupsafe/runs/164012260047) passed despite extra whitespace. With the later upstream test on the base, [the same behavior failed](https://github.com/GunaPalanivel/markupsafe/runs/164012234277) and [the repair passed](https://github.com/GunaPalanivel/markupsafe/runs/164013233852).

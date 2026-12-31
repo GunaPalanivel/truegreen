@@ -37,6 +37,14 @@ For a Python package with a root `pyproject.toml`, `setup.cfg` or `setup.py`, th
 2. Open a PR that adds a passing test for existing behavior. In the maker-checker job, compare Cell 1 with the base suite and Cell 4 with the candidate suite. Investigate missing tests or a skipped verdict even when the job is green.
 3. In a disposable branch, change a behavior and its expected result together. Confirm the original test fails in Cell 2. Restore the behavior and rerun with the same preset.
 
+To check a committed preset locally, use a disposable Linux environment with Git, Python 3.13 and your test dependencies. Keep a trusted copy of this release outside the downstream repository. From the downstream root, check out the candidate and run the following command. Replace `origin/main` with a base commit that already contains the preset.
+
+```sh
+python3.13 /path/to/truegreen/scripts/replay_preset.py origin/main
+```
+
+The command checks both commits against this release and runs the matching bundled Python code. It uses your installed tools and executes repository tests. It cannot reproduce hosted isolation, PR labels or reviewer policy. A changed or unrecognized preset stops the replay. On Windows, use a fresh Linux checkout to avoid line-ending conversions in test fixtures.
+
 See the [duplicate refund rehearsal](VERIFICATION.md#duplicate-refund-rehearsal) for both outcomes.
 
 ## Read a result
