@@ -85,7 +85,7 @@ def github(path, method="GET", data=None):
     return json.loads(read(*args, data=json.dumps(data).encode() if data is not None else None))
 
 
-def summary(repo, pr, uid, attempt):
+def evidence(repo, pr, uid, attempt):
     require(re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
             and repo.split("/")[1] not in {".", ".."} and pr > 0 and attempt > 0,
             "invalid target")
@@ -147,8 +147,13 @@ def summary(repo, pr, uid, attempt):
     body = (f"{MARKER}\n### TrueGreen advisory\n\n"
             f"The guest reported `{verdict}` for [this presubmit](https://github.com/{repo}/runs/{check_id}). "
             f"{omissions}\n\n"
-            f"Base `{base}` Ã‚Â· Candidate `{head}` Ã‚Â· Tested merge `{merge}`\n\n"
-            f"Run `{uid}` Ã‚Â· Attempt {attempt}. This summary grants no approval.")
+            f"Base `{base}` | Candidate `{head}` | Tested merge `{merge}`\n\n"
+            f"Run `{uid}` Ãƒâ€šÃ‚Â· Attempt {attempt}. This summary grants no approval.")
+    return body, current, report
+
+
+def summary(repo, pr, uid, attempt):
+    body, current, _ = evidence(repo, pr, uid, attempt)
     return body, current
 
 

@@ -34,6 +34,19 @@ Review the candidate, tested merge and check link. Guest results are advisory. T
 
 To publish with an authorized user account, replace `--preview` with `--publish --author-id "$EXPECTED_USER_ID"`. Use a single trusted publisher host per repository. The command creates a public conversation comment or updates the account's existing marked comment. An identical replay leaves the comment untouched. Duplicate owned comments stop publication. The local lock cannot serialize separate hosts. After an interrupted write, inspect the PR before retrying. Clear a stale lock in your home directory only after checking that no publisher is running.
 
+## Check the GitHub SARIF target
+
+From a trusted host, preview the current PR and its tested merge before granting write access.
+
+```sh
+python -I scripts/publish_sarif.py --preview --repo "$OWNER_REPO" --pr "$PR" \
+  --run "$RUN_UUID" --attempt "$ATTEMPT"
+```
+
+The preview reads the current check and compares the tested commit with GitHub's PR merge ref. Chainguard can build a different commit from GitHub. When the IDs differ, keep the local export. Identical file trees do not establish that the same commit ran.
+
+For an authorized upload to a matching merge, replace `--preview` with `--publish`. The command refuses incomplete or unmapped results, checks the current evidence again and sends one report. It checks processing for up to 12 polls and verifies the resulting commit, ref, tool and category. If processing remains pending, inspect the printed upload ID before retrying. Neither mode changes the checker verdict. With neither mode selected the command makes no requests.
+
 ## Export a local SARIF report
 
 Use a trusted checkout. Save the JSON object after `CHECKMATE_REPORT_JSON: ` as `report.json`. Match its base, candidate and tested revision to the hosted run first. Nested checks can print reports for other commits.
