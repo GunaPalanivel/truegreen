@@ -281,6 +281,10 @@ The [previous README](https://github.com/GunaPalanivel/truegreen/blob/88ddeedf0d
 
 ## Review a checker upgrade
 
+Product PRs build and test the four [v2 presets](presets/v2). The repository keeps its installed checker pinned so the candidate cannot replace its own judge. To verify a release, run `python scripts/bundle.py --check` and the preset tests above. Compare the installed file with the base using `git diff --exit-code origin/main HEAD -- .chainguard/`.
+
+The procedure below applies only to a separate installation PR that copies the reviewed v2 Python preset into the protected Check. The verifier requires an exact byte match.
+
 Run the advisory verifier from a trusted TrueGreen clone with Python 3.13, Git, authenticated `gh` and `chainctl`. Fetch the PR commit into that clone. Keep the reviewed generator and manifest outside the candidate checkout. The verifier executes that generator locally with your user permissions. Review its code before pinning the exact file bytes. Never accept a generator or manifest solely because the PR supplies it.
 
 ```sh

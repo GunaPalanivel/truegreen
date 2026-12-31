@@ -1,6 +1,6 @@
 """Black-box E2E acceptance suite for the bundled Chainguard Check.
 
-Executes `.chainguard/ci/truegreen.yaml` (full bash script on POSIX;
+Executes the generated Python preset (full bash script on POSIX;
 extracted Python payload via `sys.executable` on Windows) against
 isolated temporary git repositories covering S1-S12, B1-B8, Cell 2b
 anti-bypass checks, polyglot Python+Go, and Node (`node --test`).
@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import runpy
 import re
 import shutil
 import subprocess
@@ -23,7 +24,7 @@ import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PRIMARY_YAML = REPO_ROOT / ".chainguard" / "ci" / "truegreen.yaml"
+PRIMARY_YAML = runpy.run_path(str(REPO_ROOT / "scripts" / "bundle.py"))["OUTPUT_PATHS"][0]
 
 _MAX_ANNOTATIONS = 50
 _MAX_SUMMARY_BYTES = 51_200

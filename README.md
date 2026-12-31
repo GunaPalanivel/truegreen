@@ -10,10 +10,12 @@ Enable [Chainguard Checks](https://www.chainguard.dev/docs/chainguard/checks) on
 
 | Project | Copy from | Copy to |
 | --- | --- | --- |
-| Python | [.chainguard/ci/truegreen.yaml](.chainguard/ci/truegreen.yaml) | `.chainguard/ci/truegreen.yaml` |
-| Python with an existing `.chainguard/ci.yaml` | [presets/single-file/truegreen.yaml](presets/single-file/truegreen.yaml) | `.chainguard/truegreen.yaml` |
-| Go | [presets/go/truegreen.yaml](presets/go/truegreen.yaml) | `.chainguard/ci/truegreen.yaml` |
-| JavaScript or TypeScript | [presets/node/truegreen.yaml](presets/node/truegreen.yaml) | `.chainguard/ci/truegreen.yaml` |
+| Python | [presets/v2/python/truegreen.yaml](presets/v2/python/truegreen.yaml) | `.chainguard/ci/truegreen.yaml` |
+| Python with an existing `.chainguard/ci.yaml` | [presets/v2/single-file/truegreen.yaml](presets/v2/single-file/truegreen.yaml) | `.chainguard/truegreen.yaml` |
+| Go | [presets/v2/go/truegreen.yaml](presets/v2/go/truegreen.yaml) | `.chainguard/ci/truegreen.yaml` |
+| JavaScript or TypeScript | [presets/v2/node/truegreen.yaml](presets/v2/node/truegreen.yaml) | `.chainguard/ci/truegreen.yaml` |
+
+Use the versioned presets above for new installations. This repository runs an older checker in `.chainguard/ci/` that accepts label-only overrides. The unversioned presets also retain that behavior. Running `python scripts/bundle.py` updates only the v2 distribution.
 
 Run this from the downstream checkout.
 

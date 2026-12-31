@@ -16,7 +16,7 @@ from uuid import UUID
 
 
 CHECK = ".chainguard/ci/truegreen.yaml"
-BUNDLES = [CHECK, *(f"presets/{name}/truegreen.yaml" for name in ("single-file", "go", "node"))]
+BUNDLES = [f"presets/v2/{name}/truegreen.yaml" for name in ("python", "single-file", "go", "node")]
 
 
 def require(ok, reason):
@@ -62,11 +62,13 @@ def check_findings(report, tests):
 def verify_bundles(head, generator):
     require(read("git", "show", f"{head}:scripts/bundle.py") == generator,
             "generator differs from reviewed copy")
-    protected = read("git", "ls-tree", "-r", head, *BUNDLES, "scripts/bundle.py", "src/truegreen")
+    protected = read("git", "ls-tree", "-r", head, CHECK, *BUNDLES, "scripts/bundle.py", "src/truegreen")
     require(all(line.startswith(b"100644 blob ") for line in protected.splitlines()),
             "unexpected generator, bundle or source file mode")
     paths = read("git", "ls-tree", "-r", "--name-only", head, ".chainguard").decode().splitlines()
     require(paths == [CHECK], "unexpected Check configuration")
+    require(read("git", "show", f"{head}:{CHECK}") == read("git", "show", f"{head}:{BUNDLES[0]}"),
+            "installed Check differs from the Python release")
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         script = root / "scripts/bundle.py"

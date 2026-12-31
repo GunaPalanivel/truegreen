@@ -1,9 +1,9 @@
 """Clean-room preset execution tests for Go, Node, and Python YAML bundles.
 
 Extracts the embedded runner and validates declared vars from:
-- `presets/go/truegreen.yaml`
-- `presets/node/truegreen.yaml`
-- `presets/single-file/truegreen.yaml`
+- `presets/v2/go/truegreen.yaml`
+- `presets/v2/node/truegreen.yaml`
+- `presets/v2/single-file/truegreen.yaml`
 
 Runs each preset against independent clean-room fixtures distinct from
 S1-S12 / B1-B8.
@@ -15,6 +15,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -25,9 +26,9 @@ import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-GO_PRESET_YAML = REPO_ROOT / "presets" / "go" / "truegreen.yaml"
-NODE_PRESET_YAML = REPO_ROOT / "presets" / "node" / "truegreen.yaml"
-SINGLE_FILE_PRESET_YAML = REPO_ROOT / "presets" / "single-file" / "truegreen.yaml"
+_, SINGLE_FILE_PRESET_YAML, GO_PRESET_YAML, NODE_PRESET_YAML = (
+    runpy.run_path(str(REPO_ROOT / "scripts" / "bundle.py"))["OUTPUT_PATHS"]
+)
 
 _HAS_GO = shutil.which("go") is not None
 _HAS_NODE = shutil.which("node") is not None
@@ -316,7 +317,7 @@ def _run_preset(
 
 
 # ---------------------------------------------------------------------------
-# presets/go/truegreen.yaml clean-room tests
+# presets/v2/go/truegreen.yaml clean-room tests
 # ---------------------------------------------------------------------------
 
 _GO_BASE = {
@@ -421,7 +422,7 @@ def test_go_preset_missing_runtime_inconclusive(
 
 
 # ---------------------------------------------------------------------------
-# presets/node/truegreen.yaml clean-room tests
+# presets/v2/node/truegreen.yaml clean-room tests
 # ---------------------------------------------------------------------------
 
 _NODE_BASE_PKG = '{\n  "name": "cleanroom-wallet",\n  "version": "1.0.0",\n  "type": "module"\n}\n'
@@ -601,7 +602,7 @@ def test_node_preset_missing_runtime_inconclusive(
 
 
 # ---------------------------------------------------------------------------
-# presets/single-file/truegreen.yaml clean-room bare-pytest Python tests
+# presets/v2/single-file/truegreen.yaml clean-room bare-pytest Python tests
 # ---------------------------------------------------------------------------
 
 _PY_BARE_BASE = {

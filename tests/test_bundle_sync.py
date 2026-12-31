@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import runpy
 import re
 import subprocess
 import sys
@@ -19,11 +20,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUNDLE_SCRIPT = REPO_ROOT / "scripts" / "bundle.py"
 CHAINGUARD_DIR = REPO_ROOT / ".chainguard"
-PRIMARY_YAML = CHAINGUARD_DIR / "ci" / "truegreen.yaml"
-PRESET_YAML = REPO_ROOT / "presets" / "single-file" / "truegreen.yaml"
-GO_PRESET_YAML = REPO_ROOT / "presets" / "go" / "truegreen.yaml"
-NODE_PRESET_YAML = REPO_ROOT / "presets" / "node" / "truegreen.yaml"
-YAML_PATHS = (PRIMARY_YAML, PRESET_YAML, GO_PRESET_YAML, NODE_PRESET_YAML)
+YAML_PATHS = runpy.run_path(str(REPO_ROOT / "scripts" / "bundle.py"))["OUTPUT_PATHS"]
+PRIMARY_YAML, PRESET_YAML, GO_PRESET_YAML, NODE_PRESET_YAML = YAML_PATHS
 
 FORBIDDEN_YAML_KEYS = frozenset({"docs", "network", "jobs", "on", "runs-on"})
 ALLOWED_TOP_LEVEL_KEYS = frozenset({"version", "environment", "checks"})
@@ -516,3 +514,11 @@ def test_cli_smoke_empty_git_repo_handles_refs(
     _, report = _parse_report_json(proc.stdout)
     assert report["verdict"] == expected_verdict
     assert report["exit_code"] == expected_exit
+
+def test_release_outputs_are_separate_from_repository_ci():
+    expected = tuple(REPO_ROOT / "presets" / "v2" / name / "truegreen.yaml"
+                     for name in ("python", "single-file", "go", "node"))
+    assert runpy.run_path(str(BUNDLE_SCRIPT))["OUTPUT_PATHS"] == expected
+    for path in expected:
+        assert path.is_file()
+        assert 'CHECKMATE_PR_NUMBER:' in path.read_text(encoding="utf-8")

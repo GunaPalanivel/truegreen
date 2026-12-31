@@ -13,22 +13,22 @@ SRC_PKG_DIR = REPO_ROOT / "src" / "truegreen"
 
 OUTPUT_TARGETS: tuple[tuple[Path, str, str], ...] = (
     (
-        REPO_ROOT / ".chainguard" / "ci" / "truegreen.yaml",
+        REPO_ROOT / "presets" / "v2" / "python" / "truegreen.yaml",
         "[bash, git, python-3.13, py3.13-pytest]",
         "# Default runtime: Python 3.13 + pytest (zero egress).",
     ),
     (
-        REPO_ROOT / "presets" / "single-file" / "truegreen.yaml",
+        REPO_ROOT / "presets" / "v2" / "single-file" / "truegreen.yaml",
         "[bash, git, python-3.13, py3.13-pytest]",
         "# Default runtime: Python 3.13 + pytest (zero egress).",
     ),
     (
-        REPO_ROOT / "presets" / "go" / "truegreen.yaml",
+        REPO_ROOT / "presets" / "v2" / "go" / "truegreen.yaml",
         "[bash, git, python-3.13, go]",
         "# Go runtime preset (zero egress; dependency downloads require opt-in presets/ecosystem-egress/go.yaml.snippet).",
     ),
     (
-        REPO_ROOT / "presets" / "node" / "truegreen.yaml",
+        REPO_ROOT / "presets" / "v2" / "node" / "truegreen.yaml",
         "[bash, git, python-3.13, nodejs-22]",
         "# Node.js runtime preset (zero egress; npm downloads require opt-in presets/ecosystem-egress/node.yaml.snippet).",
     ),

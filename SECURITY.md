@@ -24,6 +24,8 @@ This is a static guard for those repository files. It does not establish that an
 
 ## Approve a contract change
 
+The following approval policy applies to [v2 presets](presets/v2). This repository's installed checker and the unversioned presets still accept label-only overrides. Restrict label permissions until you have installed v2. Review the installation separately from changes to the generated distribution.
+
 Treat `spec-change` as a request. The checker reads `.chainguard/truegreen-approval.json` from the resolved base commit before candidate execution. The record must name the exact candidate:
 
 ```json

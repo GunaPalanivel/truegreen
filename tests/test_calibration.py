@@ -1,6 +1,6 @@
 """Step 8 Best Save demo E2E test and offline external ground-truth calibration.
 
-Executes the bundled Check from `.chainguard/ci/truegreen.yaml` (full bash
+Executes the bundled Check from the generated Python preset (full bash
 script on POSIX; extracted Python payload via `sys.executable` on Windows)
 against:
 1. Local `demo/` shopping-cart Best Save proof (deceptive commit blocked,
@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import runpy
 import re
 import shutil
 import subprocess
@@ -27,7 +28,7 @@ import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PRIMARY_YAML = REPO_ROOT / ".chainguard" / "ci" / "truegreen.yaml"
+PRIMARY_YAML = runpy.run_path(str(REPO_ROOT / "scripts" / "bundle.py"))["OUTPUT_PATHS"][0]
 DEMO_DIR = REPO_ROOT / "demo"
 
 _MAX_ANNOTATIONS = 50
