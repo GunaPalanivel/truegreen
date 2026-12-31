@@ -4,6 +4,8 @@ truegreen is a Chainguard Check that runs pull request code against the base rev
 
 In the [discount demo](https://github.com/GunaPalanivel/truegreen-demo/pull/1), we deliberately broke a 10% discount and changed the tests to expect the full price. All six tests passed locally. [TrueGreen caught two failures](https://github.com/GunaPalanivel/truegreen-demo/runs/161763557455) against the original tests. The [repair passed](https://github.com/GunaPalanivel/truegreen-demo/runs/161764222234) with the same Check. [Replay both commits](VERIFICATION.md#hosted-checks).
 
+In a [second demo](VERIFICATION.md#double-discount-with-v2), seven edited tests passed while the cart charged $0.81 for a $1 notebook with 10% off. The original test expected $0.90. Two simulated shoppers saw the same discrepancy.
+
 ## Install
 
 Enable [Chainguard Checks](https://www.chainguard.dev/docs/chainguard/checks) on your GitHub repository. Copy one preset into the downstream checkout.

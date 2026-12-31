@@ -148,6 +148,8 @@ In [demo PR #4](https://github.com/GunaPalanivel/truegreen-demo/pull/4), we deli
 
 The [repair at d813d21](https://github.com/GunaPalanivel/truegreen-demo/runs/163826915130) passed all seven original tests and eight candidate tests. The reverse comparison skipped the empty source diff because the repair restored the base implementation. The rehearsal base `a490ab9` and both commits used the same Python preset, Git blob `711d8b83edb32f1e14538686701c014af6ea2ee2`. This pre-event rehearsal targeted a separate branch.
 
+On December 31, 2026, we ran the two versions of `cart.py` behind the same sample checkout. Two Firedrill profiles, one on desktop and one on a phone, applied `SAVE10` to a $1 notebook. Both completed the task on both versions. Both reported $0.81 at `cf54a57` and $0.90 at `d813d21`. They stopped before payment. The private simulation reports describe those two sessions per version. The public Check links above show the test results.
+
 ### Original discount rehearsal
 
 In [demo PR #1](https://github.com/GunaPalanivel/truegreen-demo/pull/1), we planted a discount regression and rewrote the expectations. The original tests expected a 100-unit cart with 10% off to cost 90 and a 250-unit cart with 100% off to cost zero. The broken code returned 100 and 250.
