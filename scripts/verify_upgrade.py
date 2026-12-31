@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from urllib.parse import quote
 from uuid import UUID
 
 
@@ -102,6 +103,26 @@ def check_review(reviews, reviewer_id, author_id, head):
     return latest["id"]
 
 
+PRESUBMIT = "Chainguard Checks (presubmit)"
+CHAINGUARD_APP = 210473
+
+
+def check_presubmit(rules, checks, head, run_name):
+    """Bind the hosted evidence to the active main rule and GitHub's latest check."""
+    require(any(item["context"] == PRESUBMIT and item.get("integration_id") == CHAINGUARD_APP
+                for rule in rules if rule["type"] == "required_status_checks"
+                for item in rule["parameters"]["required_status_checks"]),
+            "main does not require the Chainguard app presubmit")
+    require(len(checks) == 1, "missing or ambiguous GitHub presubmit")
+    check = checks[0]
+    require(check["name"] == PRESUBMIT and check["app"]["id"] == CHAINGUARD_APP
+            and check["head_sha"] == head and check["status"] == "completed"
+            and check["conclusion"] == "failure", "unexpected GitHub presubmit")
+    external = json.loads(check["external_id"])
+    require(isinstance(external, dict) and external.get("trigger") == "presubmit"
+            and external.get("run") == run_name, "GitHub points to a different Chainguard run")
+
+
 def verify(plan, generator, reviewer_id=None):
     repo, number = plan["repository"], int(plan["pr"])
     base, head = plan["base"], plan["candidate"]
@@ -117,9 +138,13 @@ def verify(plan, generator, reviewer_id=None):
         commit = json.loads(read("gh", "api", f"repos/{repo}/git/commits/{merge}"))
         require(commit["tree"]["sha"] == plan["tree"], "merge tree changed")
 
+        rules = json.loads(read("gh", "api", f"repos/{repo}/rules/branches/main"))
+        checks = json.loads(read("gh", "api", f"repos/{repo}/commits/{head}/check-runs"
+                                 f"?filter=latest&app_id={CHAINGUARD_APP}&check_name={quote(PRESUBMIT)}"))
+        require(checks["total_count"] == 1, "expected one current GitHub presubmit")
+        check_presubmit(rules, checks["check_runs"], head, run["name"])
         return pr["user"]["id"]
 
-    author = current()
     require(read("git", "rev-parse", head + "^{tree}").decode().strip() == plan["tree"],
             "candidate tree differs from tested tree")
     info = json.loads(read("chainctl", "checks", "describe", run_id, "-o", "json"))
@@ -129,6 +154,7 @@ def verify(plan, generator, reviewer_id=None):
             and int(src["github"]["pullRequest"]) == number and src["baseRevision"] == base
             and run["trustedRevision"] == base and run["githubHeadRevision"] == head
             and run["githubMergeTree"] == plan["tree"], "hosted run mismatch")
+    author = current()
     jobs = [j for w in info["workflow_runs"] if w["workflow"] == "truegreen"
             for j in w["jobs"] if j["name"] == "maker-checker"]
     require(len(jobs) == 1 and jobs[0]["phase"] == "DONE" and int(jobs[0]["exitCode"]) == 1,

@@ -303,4 +303,6 @@ Prepare the JSON manifest independently. Record the reason for each intentional 
 | `generator_sha256` | SHA-256 of the reviewed generator, matching the committed Git blob |
 | `changed_tests` | Array of exact baseline test IDs expected to report behavior drift, or an empty array |
 
+Both modes check that main requires `Chainguard Checks (presubmit)` from GitHub app `210473`. The latest check for this commit must point to the same Chainguard run as the manifest. If GitHub starts a new run, wait for it to finish and verify its run ID before updating the manifest.
+
 This check covers one protected Check edit plus the listed behavior changes. It compares the GitHub and Chainguard revisions, checks the job exit and report, rebuilds all four layouts from Git blobs and validates each with `chainctl`. A mismatch stops the review. Both modes require the evidence to match. Review mode also prints the matching GitHub review link. The result is a snapshot. Repeat the check after any change to the PR, its base or its reviews. This tool does not establish reviewer permissions, enforce branch rules or change the failed presubmit. Review the source changes and the original logs separately. This command cannot approve a migration, override a finding or merge a PR.

@@ -91,3 +91,25 @@ def test_review_uses_latest_decision(tmp_path):
         with pytest.raises(ValueError):
             check([dict(later, state=state), original], 9, 1, head)
     assert check([original, dict(later, state="COMMENTED")], 9, 1, head) == 20
+
+
+def test_upgrade_requires_current_app_check():
+    verifier = load_verifier()
+    assert "check_presubmit" in verifier
+    check = verifier["check_presubmit"]
+    name = "Chainguard Checks (presubmit)"
+    required = dict(context=name, integration_id=210473)
+    rules = [dict(type="required_status_checks", parameters=dict(required_status_checks=[required]))]
+    run = "instances/org/runs/uuid"
+    item = dict(name=name, app=dict(id=210473), head_sha="head", status="completed",
+                conclusion="failure", external_id='{"trigger":"presubmit","run":"instances/org/runs/uuid"}')
+    check(rules, [item], "head", run)
+    for active, rows in [
+        ([], [item]), (rules, []), (rules, [item, item]),
+        (rules, [dict(item, app=dict(id=1))]), (rules, [dict(item, name="other")]),
+        (rules, [dict(item, head_sha="old")]), (rules, [dict(item, status="queued")]),
+        (rules, [dict(item, conclusion="success")]), (rules, [dict(item, external_id="{}")]),
+        (rules, [dict(item, external_id=item["external_id"].replace("org", "elsewhere"))]),
+    ]:
+        with pytest.raises(ValueError):
+            check(active, rows, "head", run)
