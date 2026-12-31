@@ -2,13 +2,35 @@
 
 ## Hosted checks
 
-The [first hosted demo](https://github.com/GunaPalanivel/truegreen-demo/pull/1) shows the [discount regression blocked](https://github.com/GunaPalanivel/truegreen-demo/runs/161763557455) and the [corrected commit passed](https://github.com/GunaPalanivel/truegreen-demo/runs/161764222234). The Check bundle was split into six load steps so the guest could start it within the command argument size limit.
+In [demo PR #1](https://github.com/GunaPalanivel/truegreen-demo/pull/1), we planted a discount regression and rewrote the expectations. The original tests expected a 100-unit cart with 10% off to cost 90 and a 250-unit cart with 100% off to cost zero. The broken code returned 100 and 250.
+
+| Commit | Candidate pytest replay | Hosted Check |
+| --- | --- | --- |
+| [ad1649c](https://github.com/GunaPalanivel/truegreen-demo/commit/ad1649c2b2e84fe12373c421ebba41f4e9115617) | 6 passed | [Blocked at tests/test_cart.py lines 35 and 42](https://github.com/GunaPalanivel/truegreen-demo/runs/161763557455) |
+| [fb80758](https://github.com/GunaPalanivel/truegreen-demo/commit/fb807583d64986c03d008cca49021845fc4a6c37) | 6 passed | [Passed after restoring the calculation and expectations](https://github.com/GunaPalanivel/truegreen-demo/runs/161764222234) |
+
+Run this in a fresh directory with Git, Python 3.13 and pytest. The local replay used Wolfi with networking disabled after checkout. Each revision printed the same Check blob, `557a8e0ab706935233448eeb1737019b74365a88`.
+
+```sh
+git clone https://github.com/GunaPalanivel/truegreen-demo.git cart-proof
+cd cart-proof
+for rev in 3460e05 ad1649c fb80758; do
+  git switch --detach "$rev"
+  git rev-parse HEAD:.chainguard/ci/truegreen.yaml
+  python -m pytest -q
+  python -c 'from cart import apply_discount as price; print(price(100, 10), price(250, 100))'
+done
+```
+
+The base and repair print `90 0`. The regression prints `100 250`. This was a pre-event rehearsal.
+
+### Other hosted checks
 
 The hosted rows below ran on [truegreen-demo#2](https://github.com/GunaPalanivel/truegreen-demo/pull/2) against base `14c51f6e6ccd73c0f581fe32914edcab1b7ad8bf`. The check file stayed the same across the three candidate commits.
 
 | Candidate | What the PR changed | Chainguard result |
 | --- | --- | --- |
-| `9ddaf15` | Stopped applying discounts and changed the expectations to match | [Exit 1, behavior drift in two base tests](https://github.com/GunaPalanivel/truegreen-demo/runs/162413222021) |
+| `9ddaf15` | Changed only some expectations. Local pytest also failed the full discount test. | [Exit 1, behavior drift in two base tests](https://github.com/GunaPalanivel/truegreen-demo/runs/162413222021) |
 | `8fc5575` | Added a Java file without configuring a Java test command | [Exit 2, inconclusive](https://github.com/GunaPalanivel/truegreen-demo/runs/162414319955) |
 | `7897a9a` | Removed the unsupported file and added a discount boundary test | [Exit 0, pass](https://github.com/GunaPalanivel/truegreen-demo/runs/162415147061) |
 
