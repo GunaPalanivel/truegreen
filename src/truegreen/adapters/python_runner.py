@@ -83,12 +83,18 @@ def resolve_mod_file(mod_name: str) -> str | None:
 
 def discover_cases() -> list[unittest.TestCase]:
     loader = unittest.TestLoader()
-    suites = [loader.discover(start_dir=str(wt_dir), top_level_dir=str(wt_dir))]
+    def discover(root: Path) -> list[unittest.TestSuite]:
+        return [
+            loader.discover(start_dir=str(root), pattern=pattern, top_level_dir=str(root))
+            for pattern in ("test*.py", "*_test.py")
+        ]
+
+    suites = discover(wt_dir)
     tests_dir = wt_dir / "tests"
     if tests_dir.is_dir() and not (tests_dir / "__init__.py").is_file():
         if str(tests_dir) not in sys.path:
             sys.path.insert(0, str(tests_dir))
-        suites.append(loader.discover(start_dir=str(tests_dir), top_level_dir=str(tests_dir)))
+        suites.extend(discover(tests_dir))
 
     cases: list[unittest.TestCase] = []
     seen_keys: set[tuple[str, str, str]] = set()
@@ -368,34 +374,6 @@ def _py_text_uses_unittest(text: str) -> bool:
     return False
 
 
-def _py_source_uses_unittest(path: Path) -> bool:
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError:
-        return False
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return _py_text_uses_unittest(text)
-
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if _py_is_unittest_runner_module(alias.name):
-                    return True
-        elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod == "unittest":
-                if any(alias.name != "mock" for alias in node.names):
-                    return True
-            elif _py_is_unittest_runner_module(mod):
-                return True
-        elif isinstance(node, ast.ClassDef):
-            if any(_py_base_is_testcase(base) for base in node.bases):
-                return True
-    return False
-
-
 def _py_source_has_bare_pytest(path: Path) -> bool:
     try:
         text = path.read_text(encoding="utf-8")
@@ -456,8 +434,7 @@ def has_pytest_indicators(wt_dir: Path) -> bool:
         for tf in test_files
         if tf.name.startswith("test_") or tf.name.endswith("_test.py")
     ]
-    if any(_py_source_uses_unittest(tf) for tf in named_test_files):
-        return False
+    # pytest can run standalone functions alongside unittest.TestCase methods.
     return any(_py_source_has_bare_pytest(tf) for tf in named_test_files)
 
 
@@ -748,6 +725,8 @@ class PythonUnittestAdapter:
             ids = {normalize_test_id(tid, wt_dir) for tid in payload.get("ids", [])}
             errors = payload.get("errors", [])
             err_msg = "\n".join(errors) if errors else None
+            if not ids and not err_msg and _py_has_python_tests(wt_dir, []):
+                err_msg = "unittest discovered no tests in Python test files"
             return ids, err_msg
         finally:
             if out_path is not None:
@@ -863,6 +842,14 @@ class PythonUnittestAdapter:
                         missing_symbol=sym,
                     )
                 )
+            if not results and target_tests is None and _py_has_python_tests(wt_dir, []):
+                return [TestResult(
+                    test_id="<unittest>",
+                    scope="module",
+                    status="error",
+                    failure_kind=FailureKind.INFRA,
+                    message="unittest discovered no tests in Python test files",
+                )]
             return results
         finally:
             if out_path is not None:

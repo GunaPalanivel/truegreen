@@ -1162,3 +1162,39 @@ def test_src_layout_uses_each_snapshot_for_collection_and_execution(tmp_path, ad
         results = adapter.run(tree, env, timeout=30)
         assert [(row.test_id, row.status) for row in results] == [(next(iter(ids)), "passed")]
     assert env["PYTHONPATH"] == str(installed)
+
+def test_unittest_suffix_and_overlapping_names(tmp_path: Path) -> None:
+    case = "import unittest\nclass Colors(unittest.TestCase):\n    def test_red(self): self.assertEqual(34, 31)\n"
+    wt = _write_tree(tmp_path / "project", {
+        "colors/__init__.py": "",
+        "colors/tests/__init__.py": "",
+        "colors/tests/ansi_test.py": case,
+        "tests/test_overlap_test.py": case,
+    })
+    adapter = PythonUnittestAdapter()
+    env = _host_env(tmp_path)
+    ids, err = adapter.collect_test_ids(wt, env, timeout=30)
+    assert err is None and len(ids) == 2
+    results = adapter.run(wt, env, timeout=30)
+    assert len(results) == 2 and all(r.status == "failed" for r in results)
+
+
+def test_unittest_empty_discovery_is_inconclusive(tmp_path: Path) -> None:
+    wt = _write_tree(tmp_path / "project", {"tests/test_empty.py": "import unittest\n"})
+    adapter = PythonUnittestAdapter()
+    env = _host_env(tmp_path)
+    ids, err = adapter.collect_test_ids(wt, env, timeout=30)
+    assert not ids and err and "no tests" in err
+    results = adapter.run(wt, env, timeout=30)
+    assert len(results) == 1 and results[0].failure_kind == FailureKind.INFRA
+    assert adapter.run(wt, env, timeout=30, target_tests=[]) == []
+
+
+def test_mixed_unittest_and_standalone_function(tmp_path: Path) -> None:
+    wt = _write_tree(tmp_path / "mixed", {
+        "ansi_test.py": (
+            "import unittest\nclass Colors(unittest.TestCase):\n"
+            "    def test_red(self): pass\ndef test_clear(): assert False\n"
+        ),
+    })
+    assert PythonPytestAdapter().detect(wt, [])
