@@ -21,6 +21,19 @@ PYTHONPATH="$TRUEGREEN_ROOT/src" CHECKMATE_RUNNER=pytest \
 
 The approval fixture checks commit binding locally. It cannot verify a human review. Assertion comparisons use syntax and can flag equivalent rewrites. They do not establish intent. The checker missed the [help option regression](https://github.com/pallets/click/commit/26aa7bf3189e19a8a63890b1c2cc7eca24312d6f) and blocked the [ANSI change](https://github.com/pallets/click/commit/2468b70997a6ec27ced4b4867954c90da3f92075) for other output changes.
 
+## Preview a PR summary
+
+Use an independently trusted checkout on the host. Keep GitHub credentials outside the guest. The script supports open, same-repository PRs with the current Chainguard presubmit and the `truegreen / maker-checker` job. With neither mode selected it does nothing.
+
+```sh
+python -I scripts/pr_summary.py --preview --repo "$OWNER_REPO" --pr "$PR" \
+  --run "$RUN_UUID" --attempt "$ATTEMPT"
+```
+
+Review the candidate, tested merge and check link. Guest results are advisory. The script checks the job attempt, log digest, revisions and current GitHub check. It leaves missing omission counts unknown. It never changes approvals or check status.
+
+To publish with an authorized user account, replace `--preview` with `--publish --author-id "$EXPECTED_USER_ID"`. Use a single trusted publisher host per repository. The command creates a public conversation comment or updates the account's existing marked comment. An identical replay leaves the comment untouched. Duplicate owned comments stop publication. The local lock cannot serialize separate hosts. After an interrupted write, inspect the PR before retrying. Clear a stale lock in your home directory only after checking that no publisher is running.
+
 ## Export a local SARIF report
 
 Use a trusted checkout. Save the JSON object after `CHECKMATE_REPORT_JSON: ` as `report.json`. Match its base, candidate and tested revision to the hosted run first. Nested checks can print reports for other commits.

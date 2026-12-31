@@ -1,0 +1,112 @@
+"""PR summary ownership and replay controls."""
+import runpy
+from pathlib import Path
+
+import pytest
+
+
+def test_summary_reconciles_only_one_owned_comment():
+    module = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "pr_summary.py"))
+    repo = "team/project"
+    prefix = f"repos/{repo}/issues/7/comments"
+    issue = f"https://api.github.com/repos/{repo}/issues/7"
+    body = module["MARKER"] + "\nfirst"
+    rows = [dict(id=1, issue_url=issue, user={"id": 90}, body=body)]
+    writes = []
+
+    def api(path, method="GET", data=None):
+        if method == "GET":
+            if path.startswith(prefix):
+                return [rows[:1], rows[1:]]
+            return rows[-1]
+        writes.append(method)
+        if method == "POST":
+            rows.append(dict(id=2, issue_url=issue, user={"id": 22}, body=data["body"]))
+        else:
+            assert path == f"repos/{repo}/issues/comments/2"
+            rows[-1].update(data)
+        return rows[-1]
+
+    def publish(text):
+        return module["upsert"](api, repo, 7, 22, text, lambda: None)
+
+    assert publish(body) == publish(body) == 2
+    assert publish(body + " updated") == 2
+    assert writes == ["POST", "PATCH"]
+    assert rows[0]["body"] == body
+    checks = []
+    module["upsert"](api, repo, 7, 22, body + " updated", lambda: checks.append(True))
+    assert len(checks) == 2
+    rows.append(dict(rows[-1], id=3))
+    with pytest.raises(ValueError, match="duplicate"):
+        publish(body)
+    assert writes == ["POST", "PATCH"]
+
+
+def test_summary_rejects_ambiguous_guest_output():
+    module = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "pr_summary.py"))
+    for text in ['{"exit_code":1,"exit_code":0}', '["a"]', '{"x":NaN}', '{"x":"' + "x"*16384 + '"}']:
+        with pytest.raises(ValueError):
+            module["parse_report"](text)
+
+
+def test_preview_checks_hosted_run_and_refuses_stale_head(monkeypatch):
+    import json
+
+    module = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "pr_summary.py"))
+    summary = module["summary"]
+    repo, uid = "team/example", "343bf098-cbf2-4396-bae3-562f9b797945"
+    base, head, merge, tree = (ch * 40 for ch in "abcd")
+    run_name = "instances/org/runs/" + uid
+    source = dict(repository="github.com/" + repo, github=dict(pullRequest="7"),
+                  revision=merge, baseRevision=base)
+    run = dict(name=run_name, sourceContext=source, phase="DONE", githubMergeTree=tree,
+               trustedRevision=base, githubHeadRevision=head)
+    job = dict(name="maker-checker", phase="DONE", currentAttempt=dict(number=1),
+               logDigest="sha256:" + "e"*64, exitCode=1)
+    workflow = dict(name=run_name + "/workflowRuns/id", workflow="truegreen", jobs=[job])
+    report = dict(base_rev=base, head_rev=merge, approval=dict(candidate_rev=head),
+                  verdict="BEHAVIOR_DRIFT", exit_code=1, violations=[{"message": "@owner"}])
+    envelope = dict(workflow_run=workflow["name"], workflow="truegreen", check=job["name"],
+                    attempt=1, log_digest=job["logDigest"])
+
+    def read(*args):
+        if args[2] == "describe":
+            return json.dumps(dict(run=run, workflow_runs=[workflow]))
+        excerpt = dict(envelope, type="excerpt", text="CHECKMATE_REPORT_JSON: " + json.dumps(report))
+        counts = dict(envelope, type="summary", shown=1, total=1, truncated=False)
+        return json.dumps(excerpt) + "\n" + json.dumps(counts)
+
+    pull = dict(state="open", base=dict(sha=base), head=dict(sha=head, repo=dict(full_name=repo)))
+
+    def github(path):
+        if path.endswith("/pulls/7"):
+            return pull
+        check = dict(id=42, name=module["CHECK"], app=dict(id=module["APP"]), head_sha=head,
+                     status="completed", external_id=json.dumps(dict(trigger="presubmit", run=run_name)))
+        return dict(total_count=1, check_runs=[check])
+
+    monkeypatch.setitem(summary.__globals__, "read", read)
+    monkeypatch.setitem(summary.__globals__, "github", github)
+    body, current = summary(repo, 7, uid, 1)
+    assert head in body and merge in body and "@owner" not in body
+    assert "did not specify" in body
+    for target, field, value in [(report, "verdict", "PASS"), (report, "verdict", "UNKNOWN"),
+                                 (report, "head_rev", head), (report, "exit_code", 0),
+                                 (envelope, "attempt", 2), (envelope, "log_digest", "other")]:
+        with monkeypatch.context() as patch:
+            patch.setitem(target, field, value)
+            with pytest.raises(ValueError):
+                summary(repo, 7, uid, 1)
+    pull["head"]["sha"] = "f"*40
+    with pytest.raises(ValueError, match="stale"):
+        current()
+
+
+def test_disabled_summary_never_contacts_services(monkeypatch):
+    import sys
+
+    main = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "pr_summary.py"))["main"]
+    monkeypatch.setattr(sys, "argv", ["pr_summary.py"])
+    monkeypatch.setitem(main.__globals__, "read", lambda *args: pytest.fail("unexpected call"))
+    assert main() is None

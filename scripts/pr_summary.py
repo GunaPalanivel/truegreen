@@ -1,0 +1,192 @@
+"""Preview or update one advisory PR comment from a trusted host outside the guest."""
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import quote
+from uuid import UUID
+
+MARKER = "<!-- truegreen:pr-summary:v1 -->"
+CHECK = "Chainguard Checks (presubmit)"
+APP = 210473
+VERDICTS = {
+    0: {"PASS", "PASS_NEW_API", "SKIPPED"},
+    1: {"BEHAVIOR_DRIFT", "TEST_TAMPER", "CONTRACT_BREAK", "RUBBER_STAMP_TEST",
+        "TAUTOLOGICAL_TEST", "HARNESS_INTEGRITY_VIOLATION", "RUNTIME_BYPASS_RISK",
+        "HEAD_BUILD_FAILED"},
+    2: {"INCONCLUSIVE", "HARNESS_ERROR"},
+}
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def parse_report(text):
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "duplicate report field")
+        return result
+
+    def invalid(_):
+        raise ValueError("invalid number")
+
+    require(len(text.encode()) <= 16384, "oversize report")
+    report = json.loads(text, object_pairs_hook=unique, parse_constant=invalid)
+    require(isinstance(report, dict), "invalid guest report")
+    return report
+
+
+def upsert(api, repo, pr, owner, body, current):
+    issue = f"https://api.github.com/repos/{repo}/issues/{pr}"
+    collection = f"repos/{repo}/issues/{pr}/comments"
+
+    def owned(row):
+        return (row["user"]["id"] == owner and row["issue_url"] == issue
+                and row["body"].partition("\n")[0].rstrip("\r") == MARKER)
+
+    def matches():
+        pages = api(collection + "?per_page=100")
+        rows = [r for page in pages for r in page if owned(r)]
+        require(len(rows) <= 1, "duplicate owned comments")
+        return rows
+
+    rows = matches()
+    if rows:
+        path = f"repos/{repo}/issues/comments/{int(rows[0]['id'])}"
+        row = api(path)
+        require(owned(row) and row["id"] == rows[0]["id"], "comment ownership changed")
+        current()
+        if row["body"] != body:
+            row = api(path, "PATCH", {"body": body})
+    else:
+        current()
+        row = api(collection, "POST", {"body": body})
+    after = matches()
+    require(after and after[0]["id"] == row["id"] and after[0]["body"] == body,
+            "comment readback failed")
+    current()
+    return row["id"]
+
+
+def read(*args, data=None):
+    return subprocess.check_output(args, input=data, timeout=60).decode()
+
+
+def github(path, method="GET", data=None):
+    args = ["gh", "api", "--hostname", "github.com", "--method", method, path]
+    if path.endswith("/comments?per_page=100"):
+        args.extend(["--paginate", "--slurp"])
+    if data is not None:
+        args.extend(["--input", "-"])
+    return json.loads(read(*args, data=json.dumps(data).encode() if data is not None else None))
+
+
+def summary(repo, pr, uid, attempt):
+    require(re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
+            and repo.split("/")[1] not in {".", ".."} and pr > 0 and attempt > 0,
+            "invalid target")
+    info = json.loads(read("chainctl", "checks", "describe", uid, "-o", "json"))
+    run = info["run"]
+    source = run["sourceContext"]
+    base, merge = source["baseRevision"], source["revision"]
+    head = run["githubHeadRevision"]
+    require(all(re.fullmatch("[a-f0-9]{40}", sha) for sha in (base, merge, head, run["githubMergeTree"]))
+            and source["repository"] == "github.com/" + repo
+            and int(source["github"]["pullRequest"]) == pr and run["trustedRevision"] == base
+            and run["phase"] == "DONE" and run["name"].endswith("/runs/" + uid),
+            "wrong or incomplete run")
+    workflow, = [w for w in info["workflow_runs"] if w["workflow"] == "truegreen"]
+    job, = [j for j in workflow["jobs"] if j["name"] == "maker-checker"]
+    require(job["phase"] == "DONE" and int(job["currentAttempt"]["number"]) == attempt
+            and re.fullmatch("sha256:[0-9a-f]{64}", job["logDigest"]), "wrong job attempt")
+    raw = read("chainctl", "checks", "logs", uid, "--workflow", "truegreen",
+               "--check", "maker-checker", "--attempt", str(attempt), "--grep",
+               "^CHECKMATE_REPORT_JSON: ", "--max", "2", "-o", "json")
+    excerpt, counts = map(json.loads, raw.splitlines())
+    for row in (excerpt, counts):
+        require(row["workflow_run"] == workflow["name"] and row["workflow"] == "truegreen"
+                and row["check"] == "maker-checker" and row["attempt"] == attempt
+                and row["log_digest"] == job["logDigest"], "wrong log identity")
+    require(excerpt["type"] == "excerpt" and counts["type"] == "summary"
+            and counts["shown"] == counts["total"] == 1 and counts["truncated"] is False,
+            "missing or ambiguous report")
+    prefix = "CHECKMATE_REPORT_JSON: "
+    require(excerpt["text"].startswith(prefix), "missing report marker")
+    report = parse_report(excerpt["text"][len(prefix):])
+    verdict = report["verdict"]
+    require(report["base_rev"] == base and report["head_rev"] == merge
+            and report["approval"]["candidate_rev"] == head
+            and type(report["exit_code"]) is int and report["exit_code"] == int(job["exitCode"])
+            and verdict in VERDICTS.get(report["exit_code"], set()), "inconsistent report")
+    omissions = "The report did not specify an omission count."
+    if "violations_truncated_count" in report:
+        omitted = report["violations_truncated_count"]
+        require(type(omitted) is int and omitted >= 0, "invalid omission count")
+        omissions = f"The report omitted {omitted} findings."
+
+    def current():
+        result = github(f"repos/{repo}/commits/{head}/check-runs?filter=latest"
+                        f"&app_id={APP}&check_name={quote(CHECK)}")
+        check, = result["check_runs"]
+        external = json.loads(check["external_id"])
+        require(result["total_count"] == 1 and check["app"]["id"] == APP
+                and check["head_sha"] == head and check["name"] == CHECK
+                and check["status"] == "completed" and external["trigger"] == "presubmit"
+                and external["run"] == run["name"], "stale presubmit")
+        pull = github(f"repos/{repo}/pulls/{pr}")
+        require(pull["state"] == "open" and pull["base"]["sha"] == base
+                and pull["head"]["sha"] == head and pull["head"]["repo"]["full_name"] == repo,
+                "stale PR or unsupported fork")
+        return int(check["id"])
+
+    check_id = current()
+    body = (f"{MARKER}\n### TrueGreen advisory\n\n"
+            f"The guest reported `{verdict}` for [this presubmit](https://github.com/{repo}/runs/{check_id}). "
+            f"{omissions}\n\n"
+            f"Base `{base}` Ã‚Â· Candidate `{head}` Ã‚Â· Tested merge `{merge}`\n\n"
+            f"Run `{uid}` Ã‚Â· Attempt {attempt}. This summary grants no approval.")
+    return body, current
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preview", action="store_true")
+    mode.add_argument("--publish", action="store_true")
+    parser.add_argument("--repo")
+    parser.add_argument("--pr", type=int)
+    parser.add_argument("--run", type=UUID)
+    parser.add_argument("--attempt", type=int)
+    parser.add_argument("--author-id", type=int)
+    args = parser.parse_args()
+    if not (args.preview or args.publish):
+        return
+    require(all([args.repo, args.pr, args.run, args.attempt]), "missing target")
+    target = (args.repo, args.pr, str(args.run), args.attempt)
+    body, _ = summary(*target)
+    if args.preview:
+        print(body)
+        return
+    require(args.author_id and args.author_id > 0 and github("user")["id"] == args.author_id,
+            "publisher identity mismatch")
+    def current():
+        latest, _ = summary(*target)
+        require(latest == body, "run changed during publication")
+
+    lock = Path.home() / (".truegreen-" + args.repo.lower().replace("/", "-") + f"-{args.pr}.lock")
+    lock.mkdir()
+    try:
+        print(upsert(github, args.repo, args.pr, args.author_id, body, current))
+    finally:
+        lock.rmdir()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, ValueError, TypeError, OSError, RecursionError, subprocess.SubprocessError):
+        sys.exit("Summary unavailable. Check current evidence and comment state before retrying.")
