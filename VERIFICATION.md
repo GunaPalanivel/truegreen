@@ -88,8 +88,13 @@ The [previous README](https://github.com/GunaPalanivel/truegreen/blob/88ddeedf0d
 Run the advisory verifier from a trusted TrueGreen clone with Python 3.13, Git, authenticated `gh` and `chainctl`. Fetch the PR commit into that clone. Keep the reviewed generator and manifest outside the candidate checkout. The verifier executes that generator locally with your user permissions. Review its code before pinning the exact file bytes. Never accept a generator or manifest solely because the PR supplies it.
 
 ```sh
-python -I scripts/verify_upgrade.py /trusted/upgrade.json /trusted/bundle.py
+python -I scripts/verify_upgrade.py /trusted/upgrade.json /trusted/bundle.py \
+  --reviewer-id "$TRUSTED_REVIEWER_ID"
 ```
+
+Choose the reviewer independently of the PR and manifest. Confirm their GitHub account with them and obtain its numeric ID with `gh api users/LOGIN --jq .id`. The reviewer must submit an approving review on the exact candidate. The verifier checks the latest decision by that account across all review pages. It rejects a different commit, a dismissal, a request for changes, a bot account or the PR author. Comments and pending reviews do not count as decisions.
+
+For diagnosis before review, use `--evidence-only` in place of `--reviewer-id`. This mode does not check approval. Running without a mode fails.
 
 Prepare the JSON manifest independently. Record the reason for each intentional change in the review.
 
@@ -102,4 +107,4 @@ Prepare the JSON manifest independently. Record the reason for each intentional 
 | `generator_sha256` | SHA-256 of the reviewed generator, matching the committed Git blob |
 | `changed_tests` | Array of exact baseline test IDs expected to report behavior drift, or an empty array |
 
-This check covers one protected Check edit plus the listed behavior changes. It compares the GitHub and Chainguard revisions, checks the job exit and report, rebuilds all four layouts from Git blobs and validates each with `chainctl`. A mismatch stops the review. Exit zero means the evidence matches the manifest. The required presubmit still failed. Review the source changes and the original logs separately. This command cannot approve a migration, override a finding or merge a PR.
+This check covers one protected Check edit plus the listed behavior changes. It compares the GitHub and Chainguard revisions, checks the job exit and report, rebuilds all four layouts from Git blobs and validates each with `chainctl`. A mismatch stops the review. Both modes require the evidence to match. Review mode also prints the matching GitHub review link. The result is a snapshot. Repeat the check after any change to the PR, its base or its reviews. This tool does not establish reviewer permissions, enforce branch rules or change the failed presubmit. Review the source changes and the original logs separately. This command cannot approve a migration, override a finding or merge a PR.
