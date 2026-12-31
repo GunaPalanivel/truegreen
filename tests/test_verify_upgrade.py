@@ -1,5 +1,7 @@
 """Upgrade evidence checks run without credentials or a candidate checkout."""
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -47,8 +49,23 @@ def test_report_requires_unique_tested_merge():
             select(log, "tested")
 
 
-def test_review_pins_reviewer_commit_and_independence():
-    check = load_verifier()["check_review"]
+def review_policy(tmp_path):
+    # A caller must explicitly choose a mode before any manifest is opened.
+    script = Path(__file__).parents[1] / "scripts/verify_upgrade.py"
+    command = [sys.executable, "-I", str(script), str(tmp_path / "missing.json"),
+               str(tmp_path / "missing.py")]
+    omitted = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert omitted.returncode == 2, omitted.stderr
+    assert "--reviewer-id" in omitted.stderr and "--evidence-only" in omitted.stderr
+    conflict = subprocess.run(command + ["--reviewer-id", "2", "--evidence-only"],
+                              capture_output=True, text=True, timeout=15)
+    assert conflict.returncode == 2, conflict.stderr
+    assert "not allowed with argument" in conflict.stderr
+    return load_verifier()["check_review"]
+
+
+def test_review_pins_reviewer_commit_and_independence(tmp_path):
+    check = review_policy(tmp_path)
     head = "a" * 40
     review = dict(id=11, user=dict(id=2, type="User"), state="APPROVED",
                   commit_id=head, submitted_at="2026-12-30T10:00:00Z")
@@ -64,9 +81,8 @@ def test_review_pins_reviewer_commit_and_independence():
             check(rows, reviewer, author, head)
 
 
-def test_review_uses_latest_decision():
-    verifier = load_verifier()
-    check = verifier["check_review"]
+def test_review_uses_latest_decision(tmp_path):
+    check = review_policy(tmp_path)
     head = "a" * 40
     original = dict(id=20, user=dict(id=9, type="User"), state="APPROVED",
                     commit_id=head, submitted_at="2026-12-30T10:00:00Z")
