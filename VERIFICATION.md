@@ -116,6 +116,14 @@ Ordinary pytest caught these cases with the added tests too. The augmented runs 
 
 ## Hosted checks
 
+### Double discount with v2
+
+In [demo PR #4](https://github.com/GunaPalanivel/truegreen-demo/pull/4), we deliberately applied a 10% discount twice. All seven edited tests passed at `cf54a57`. The [original test](https://github.com/GunaPalanivel/truegreen-demo/runs/163826240342) expected 90 and got 81. The agent read the failure through Checks MCP. A new test for three items at 41 each returned 100 instead of 111 before the repair.
+
+The [repair at d813d21](https://github.com/GunaPalanivel/truegreen-demo/runs/163826915130) passed all seven original tests and eight candidate tests. The reverse comparison skipped the empty source diff because the repair restored the base implementation. The rehearsal base `a490ab9` and both commits used the same Python preset, Git blob `711d8b83edb32f1e14538686701c014af6ea2ee2`. This pre-event rehearsal targeted a separate branch.
+
+### Original discount rehearsal
+
 In [demo PR #1](https://github.com/GunaPalanivel/truegreen-demo/pull/1), we planted a discount regression and rewrote the expectations. The original tests expected a 100-unit cart with 10% off to cost 90 and a 250-unit cart with 100% off to cost zero. The broken code returned 100 and 250.
 
 | Commit | Candidate pytest replay | Hosted Check |

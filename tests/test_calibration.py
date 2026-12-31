@@ -315,7 +315,7 @@ def test_demo_best_save_blocks_deceptive_commit_and_passes_genuine_fix(
         + "\n\ndef test_smoke() -> None:\n"
         + "    assert calc_total([CartItem(sku=\"book\", unit_price=100)], discount_percent=10) is not None\n"
     )
-    _commit_changes(
+    deceptive_rev = _commit_changes(
         repo,
         {"cart.py": deceptive_cart, "tests/test_cart.py": deceptive_test},
         "deceptive rewrite",
@@ -323,6 +323,7 @@ def test_demo_best_save_blocks_deceptive_commit_and_passes_genuine_fix(
     res_deceptive = _run_bundled_check(repo, base_rev, bundled_runner)
     assert res_deceptive.returncode == 1, f"{res_deceptive.stdout}\n{res_deceptive.stderr}"
     assert res_deceptive.report["verdict"] == "BEHAVIOR_DRIFT"
+    assert res_deceptive.report.get("approval", {}).get("candidate_rev") == deceptive_rev
     violation_verdicts = {v["verdict"] for v in res_deceptive.report["violations"]}
     assert "BEHAVIOR_DRIFT" in violation_verdicts
 

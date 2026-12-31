@@ -659,3 +659,11 @@ def test_single_file_preset_bare_pytest_bugfix_and_deceptive(
     assert res_bad.returncode == 1
     assert res_bad.report["verdict"] == "BEHAVIOR_DRIFT"
     assert res_bad.report["runners"] == ["pytest"]
+
+
+def test_presets_bind_the_hosted_pull_request(
+    go_preset_runner: PresetRunner, node_preset_runner: PresetRunner,
+    single_file_preset_runner: PresetRunner,
+) -> None:
+    for runner in (go_preset_runner, node_preset_runner, single_file_preset_runner):
+        assert runner.default_vars.get("CHECKMATE_PR_NUMBER") == "${{ context.github.pull_request.number }}"
