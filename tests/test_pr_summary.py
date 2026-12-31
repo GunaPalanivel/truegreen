@@ -124,3 +124,31 @@ def test_disabled_summary_never_contacts_services(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["pr_summary.py"])
     monkeypatch.setitem(main.__globals__, "read", lambda *args: pytest.fail("unexpected call"))
     assert main() is None
+
+
+def test_repair_proof_only_pairs_matching_history(monkeypatch):
+    import json
+    module = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "pr_summary.py"))
+    proof = module["behavior_proof"]
+    base, head, prior, blob = [s * 40 for s in "abcd"]
+    old = dict(base_rev=base, approval=dict(candidate_rev=prior),
+               behavior=dict(expected="North South", observed="North  South", mode="advisory"))
+    current = dict(verdict="PASS", behavior=dict(expected="North South", observed="North South", mode="advisory"))
+
+    def api(url):
+        if "/contents/" in url:
+            return dict(sha=blob)
+        if "/check-runs" not in url:
+            return dict(parents=[dict(sha=prior)])
+        return dict(total_count=1, check_runs=[dict(id=55, app=dict(id=module["APP"]),
+                    head_sha=prior, name="presubmit / truegreen / maker-checker", conclusion="success",
+                    pull_requests=[dict(number=3)], output=dict(text="CHECKMATE_REPORT_JSON: " + json.dumps(old)))])
+
+    monkeypatch.setitem(proof.__globals__, "github", api)
+    args = current, "org/repo", 3, base, head, "preset", blob, 77
+    assert "/runs/55" in proof(*args) and "/runs/77" in proof(*args)
+    old["base_rev"] = head
+    assert "Regression" not in proof(*args)
+    current["behavior"]["observed"] = "@owner`\n"
+    body = proof(*args)
+    assert "@owner" not in body and "\\u0060" in body

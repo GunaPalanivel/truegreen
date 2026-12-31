@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import ast
 from dataclasses import replace
 import os
@@ -617,6 +618,12 @@ source = sys.stdin.buffer.read()
 sys.path[:0] = [str(Path.cwd()), str(Path.cwd() / 'src')]
 namespace = {"__name__": "truegreen_contract"}
 exec(compile(source, ".chainguard/truegreen_contract.py", "exec"), namespace)
+if "observe" in namespace:
+    value = namespace["observe"]()
+    if not isinstance(value, str) or len(value) > 96:
+        raise ValueError("observe must return a short public string")
+    Path(sys.argv[1]).write_text(value, encoding="utf-8")
+    raise SystemExit(43)
 result = namespace["verify"]()
 if type(result) is not bool:
     raise TypeError("verify must return a bool")
@@ -625,7 +632,7 @@ raise SystemExit(41 if result else 42)
 
 
 def _mat_contract(cfg: TruegreenConfig, env: Mapping[str, str], base: Path, head: Path,
-                  notices: list[Notice]) -> Violation | None:
+                  notices: list[Notice], behavior: dict[str, str]) -> Violation | None:
     """Run the same protected probe on both exports, before downstream tests."""
     child = build_child_env(env, cfg.tmp_root)
     cell = "1"
@@ -642,25 +649,98 @@ def _mat_contract(cfg: TruegreenConfig, env: Mapping[str, str], base: Path, head
         if not entry.startswith(b"100644 blob ") or int(entry.split()[3]) > 32768:
             raise ValueError("expected a regular file up to 32 KiB")
         source = git("cat-file", "blob", entry.split()[2].decode("ascii"))
+        enforce = any(isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                      and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id == "ENFORCE"
+                      and isinstance(stmt.value, ast.Constant) and stmt.value.value is True
+                      for stmt in ast.parse(source).body)
+        values = []
         for cell, root in (("1", base), ("2", head)):
+            output = base.parent / ("observation-" + cell)
             proc = subprocess.run(
-                [sys.executable, "-I", "-B", "-c", _CONTRACT_RUNNER],
+                [sys.executable, "-I", "-B", "-c", _CONTRACT_RUNNER, str(output)],
                 cwd=root, env=child, input=source, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, timeout=10, check=False,
             )
-            if proc.returncode == 42 and cell == "2":
+            if proc.returncode == 43 and output.is_file() and not output.is_symlink() and output.stat().st_size <= 384:
+                value = output.read_text(encoding="utf-8")
+                if len(value) > 96:
+                    raise ValueError("observation too long")
+                values.append(value)
+            elif proc.returncode == 41 or (cell == "2" and proc.returncode == 42):
+                values.append("True" if proc.returncode == 41 else "False")
+            else:
+                raise ValueError("probe did not complete")
+        behavior.update(expected=values[0], observed=values[1], mode="enforced" if enforce else "advisory")
+        if values[0] != values[1]:
+            message = f"Expected {json.dumps(values[0])}, observed {json.dumps(values[1])}."
+            if enforce:
                 return Violation(Verdict.FAIL_CONTRACT_BREAK, "2", "Protected contract failed",
-                                 "verify() returned True on the base and False on the candidate.",
-                                 file=_CONTRACT_PATH)
-            if proc.returncode != 41:
-                raise ValueError("baseline failed or probe did not return a boolean")
+                                 message, file=_CONTRACT_PATH)
+            notices.append(Notice("warning", "Advisory contract mismatch", message, file=_CONTRACT_PATH))
+            return None
         notices.append(Notice("notice", "Protected contract passed",
-                              "verify() returned True on both revisions.", file=_CONTRACT_PATH))
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                              "Both revisions agreed on the protected check.", file=_CONTRACT_PATH))
+    except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as exc:
         return Violation(Verdict.ERROR_HARNESS, cell, "Protected contract could not verify behavior",
-                         f"Cell {cell}: {type(exc).__name__}. Run a silent verify() returning a boolean "
+                         f"Cell {cell}: {type(exc).__name__}. Use a valid verify() or observe() "
                          "within 10 seconds on both revisions.", file=_CONTRACT_PATH)
     return None
+
+
+def _mat_prior_test(cfg, env, work, adapters, dep_plan, notices):
+    """Check a single test-only first-parent change, using clean exports for each run."""
+    runner = next((a for a in adapters if a.name in ("unittest", "pytest")), None)
+    if runner is None:
+        return None
+    previous = _mat_resolve_commit(cfg.repo_root, cfg.base_rev + "^1", work, env)
+    if not previous:
+        notices.append(Notice("notice", "Earlier tests unavailable",
+                              "No first parent available for historical comparison."))
+        return None
+    try:
+        changes = get_changed_files(cfg.repo_root, previous, cfg.base_rev, env=env)
+        if len(changes) != 1:
+            return None
+        change = changes[0]
+        rel = change.path
+        if change.status != "M" or change.surface != FileSurface.TEST or not rel.endswith(".py"):
+            return None
+        before = work / "prior"
+        export_archive_tree(cfg.repo_root, previous, before, tmp_root=work, env=env)
+        old = before / rel
+        if not old.is_file() or not old.resolve().is_relative_to(before.resolve()):
+            return None
+        targets = sorted({f"{rel}::{name}" for name, _, reason in
+                          check_test_weakening(old, work / "base" / rel)
+                          if reason.startswith("exact comparison replaced")})
+        if not targets:
+            return None
+        original = old.read_bytes()
+        for rev, child, name in ((cfg.base_rev, dep_plan.base_env, "prior-base"),
+                                 (cfg.head_rev, dep_plan.head_env, "prior-head")):
+            root = work / name
+            export_archive_tree(cfg.repo_root, rev, root, tmp_root=work, env=env)
+            path = root / rel
+            if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+                raise ValueError("historical test path unavailable")
+            path.write_bytes(original)
+            results = runner.run(root, child, min(30, compute_cell_timeout(cfg.deadline_epoch, 5)), targets)
+            if sorted(r.test_id for r in results) != targets:
+                raise ValueError("historical inventory changed")
+            for result in results:
+                if result.status == "passed":
+                    continue
+                if rev == cfg.head_rev and result.failure_kind == FailureKind.ASSERTION:
+                    return Violation(Verdict.FAIL_BEHAVIOR_DRIFT, "2", "Earlier assertion failed",
+                                     f"Test from {previous[:12]} passed on base and failed on candidate. "
+                                     + result.message[:350], file=rel, test_id=result.test_id)
+                raise ValueError("unusable comparison")
+        notices.append(Notice("notice", "Earlier assertion passed", f"Replayed tests from {previous[:12]}."))
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+        notices.append(Notice("warning", "Earlier comparison inconclusive",
+                              "Could not compare the earlier assertion on both revisions."))
+    return None
+
 
 
 def run_matrix(
@@ -1109,7 +1189,29 @@ def run_matrix(
                 agent_directive=f"Inconclusive: {msg}",
             )
 
-        contract = _mat_contract(cfg, eff_env, wt_base, wt_head, notices)
+        src_paths = [cf.path for cf in changed_files if cf.surface == FileSurface.SRC]
+        changed_src_files = [
+            cf
+            for cf in changed_files
+            if cf.surface == FileSurface.SRC and cf.status in {"A", "M", "R", "C"}
+        ]
+        test_files = [
+            cf
+            for cf in changed_files
+            if cf.surface == FileSurface.TEST and cf.status in {"A", "M", "R", "C"}
+        ]
+        exec_src_diff = (
+            has_executable_src_diff(
+                cfg.repo_root, cfg.base_rev, cfg.head_rev, src_paths, env=eff_env
+            )
+            if src_paths
+            else False
+        )
+
+        behavior: dict[str, str] = {}
+        contract = _mat_contract(cfg, eff_env, wt_base, wt_head, notices, behavior)
+        if not contract and not behavior and exec_src_diff and not test_files and not spec_override:
+            contract = _mat_prior_test(cfg, eff_env, work_root, available_adapters, dep_plan, notices)
         if contract:
             violations.append(contract)
 
@@ -1310,6 +1412,10 @@ def run_matrix(
                 base_test_path, head_test_path
             ):
                 full_tid = f"{cf.path}::{qname}"
+                if reason.startswith("exact comparison replaced"):
+                    notices.append(Notice("warning", "Review weakened comparison",
+                                          f"{qname}: {reason}", file=cf.path, line=line_no))
+                    continue
                 if cf.path.endswith(".py") and not spec_override:
                     weakened.add(full_tid)
                 if "static skip/xfail" in reason and full_tid in seen_tamper_ids:
@@ -1509,24 +1615,6 @@ def run_matrix(
         buckets: dict[str, list[TestResult]] = {}
         stream_failures: set[str] = set()
         # --- Cell 3: BASE src x HEAD new/modified tests ---
-        src_paths = [cf.path for cf in changed_files if cf.surface == FileSurface.SRC]
-        changed_src_files = [
-            cf
-            for cf in changed_files
-            if cf.surface == FileSurface.SRC and cf.status in {"A", "M", "R", "C"}
-        ]
-        test_files = [
-            cf
-            for cf in changed_files
-            if cf.surface == FileSurface.TEST and cf.status in {"A", "M", "R", "C"}
-        ]
-        exec_src_diff = (
-            has_executable_src_diff(
-                cfg.repo_root, cfg.base_rev, cfg.head_rev, src_paths, env=eff_env
-            )
-            if src_paths
-            else False
-        )
         modified_targets = (
             extract_modified_test_targets(
                 cfg.repo_root, cfg.base_rev, cfg.head_rev, test_files, env=eff_env
@@ -2069,6 +2157,8 @@ def run_matrix(
                 "No changed tests to run against the original code. "
                 f"Check a boundary case for {src_paths[0]} against its documented behavior."
             )
+        if behavior.get("mode") == "advisory" and behavior["expected"] != behavior["observed"]:
+            directive = "Advisory contract mismatch. " + directive
         for cell in cells:
             if cell.status == "SKIPPED":
                 directive = directive.rstrip(".") + f". Cell {cell.cell} skipped ({cell.detail})."
@@ -2082,6 +2172,7 @@ def run_matrix(
             unavailable_runners=[a.name for a, _ in unavailable_info],
             unsupported_files=unsupported_src_files,
             verdict_reason=directive,
+            behavior=behavior,
             cells=cells,
             violations=violations,
             notices=notices,

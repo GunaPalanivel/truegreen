@@ -109,6 +109,7 @@ class MatrixReport:
     agent_directive: str = ""
     dynamic_skip_checked: bool = True
     approval: Optional[SpecApproval] = None
+    behavior: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

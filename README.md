@@ -97,14 +97,20 @@ Reviewer-policy protection covers `REVIEW.md`, CodeRabbit YAML, Copilot review i
 A test can lose an assertion before a later change breaks the behavior. To cover that gap, install an optional `.chainguard/truegreen_contract.py` on the protected base alongside the preset. For example, this probe checks the public color sequence in Colorama.
 
 ```python
-def verify():
+def observe():
     from colorama import Fore
-    return Fore.RED == "\033[31m"
+    return Fore.RED
 ```
 
-Run the checker only in an isolated workspace without secrets. The same trusted file runs against the base and the candidate before their test suites. It executes repository code with the check's Python interpreter. Only the checkout and its `src/` directory are added to the import path. Keep the file under 32 KiB, use mode 100644 and finish within ten seconds per revision. Output is discarded.
+The protected file runs once per revision. The base result is the expected value. Return a public string of up to 96 characters. Both values can appear in logs and PR summaries. Keep secrets and user data out. A legacy `verify()` may instead return a boolean and must pass on the base.
 
-A true baseline and false candidate block with `CONTRACT_BREAK`. A false baseline, exception, timeout or invalid result is a harness error. A candidate cannot authorize a contract edit with a label. Maintain the file through the same protected process as the check configuration. Without the file, TrueGreen has no independent memory of earlier expectations.
+**Migration from the earlier blocking pilot.** Mismatches are advisory by default. Add the top-level literal `ENFORCE = True` on the protected base to block mismatches with `CONTRACT_BREAK`. A failing baseline, exception, timeout or invalid result remains a harness error. Existing test and integrity failures still block. A PR label cannot authorize editing the contract.
+
+Run in an isolated guest without credentials. Repository code runs with the check's Python interpreter. The checkout and its `src/` directory are importable. Use a regular file with mode 100644, at most 32 KiB and a ten-second budget per revision.
+
+Without a contract, a source-only Python change can still trigger a limited historical replay. TrueGreen inspects the base's first parent for a single edited test file that replaced equality with a prefix or suffix check on the same expression. It replays the affected tests on both revisions. A previous assertion that passes on the base and fails on the candidate blocks unapproved drift. Missing history or an inconclusive replay provides no evidence of safety. Older changes, mixed commits and other forms of weakening can escape this check.
+
+The trusted PR summary links a repair only when the immediately preceding commit has a matching observation from the same PR, base and preset. It skips unrelated or ambiguous runs.
 
 ## Measure one weakened assertion
 

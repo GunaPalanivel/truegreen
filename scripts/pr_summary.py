@@ -85,6 +85,55 @@ def github(path, method="GET", data=None):
     return json.loads(read(*args, data=json.dumps(data).encode() if data is not None else None))
 
 
+def _public_value(value):
+    require(type(value) is str and len(value) <= 96, "invalid observation")
+    return json.dumps(value, ensure_ascii=True).replace("@", r"\u0040").replace("`", r"\u0060")
+
+
+def behavior_proof(report, repo, pr, base, head, path, blob, check_id):
+    pair = report.get("behavior")
+    if not pair:
+        return ""
+    mode = pair["mode"]
+    require(mode in ("advisory", "enforced"), "invalid contract mode")
+    expected, observed = pair["expected"], pair["observed"]
+    state = "mismatch" if expected != observed else "matched"
+    proof = (f"Protected contract {state} ({mode})\n\nExpected `{_public_value(expected)}`  \n"
+             f"Observed `{_public_value(observed)}`\n\n")
+    if expected != observed or report["verdict"] != "PASS":
+        return proof
+    # Only an immediate predecessor on this PR with the same base and checker qualifies.
+    parents = github(f"repos/{repo}/commits/{head}")["parents"]
+    if len(parents) != 1:
+        return proof
+    prior = parents[0]["sha"]
+    require(re.fullmatch("[0-9a-f]{40}", prior), "invalid parent")
+    name = "presubmit / truegreen / maker-checker"
+    runs = github(f"repos/{repo}/commits/{prior}/check-runs?filter=latest&app_id={APP}&check_name={quote(name)}")
+    if runs["total_count"] != 1:
+        return proof
+    job, = runs["check_runs"]
+    if not (job["app"]["id"] == APP and job["name"] == name and job["head_sha"] == prior
+            and job["conclusion"] in ("failure", "success")
+            and any(p["number"] == pr for p in job["pull_requests"])):
+        return proof
+    prefix = "CHECKMATE_REPORT_JSON: "
+    lines = [s[len(prefix):] for s in (job["output"]["text"] or "").splitlines() if s.startswith(prefix)]
+    if len(lines) != 1:
+        return proof
+    old = parse_report(lines[0])
+    prev = old.get("behavior") or {}
+    if (old.get("base_rev") != base or (old.get("approval") or {}).get("candidate_rev") != prior
+            or prev.get("expected") != expected or prev.get("mode") != mode
+            or not isinstance(prev.get("observed"), str) or prev["observed"] == expected
+            or github(f"repos/{repo}/contents/{path}?ref={prior}")["sha"] != blob):
+        return proof
+    return (proof + f"[Regression](https://github.com/{repo}/runs/{int(job['id'])}) "
+            f"observed `{_public_value(prev['observed'])}`. "
+            f"[Repair](https://github.com/{repo}/runs/{check_id}) matched the base.\n\n")
+
+
+
 def evidence(repo, pr, uid, attempt):
     require(re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
             and repo.split("/")[1] not in {".", ".."} and pr > 0 and attempt > 0,
@@ -162,10 +211,26 @@ def evidence(repo, pr, uid, attempt):
     require(all(key in ("1", "2", "2b", "3", "4") for key in skipped), "invalid cell")
     scope = "Skipped cells " + ", ".join(skipped) + ". " if skipped else ""
     check_id = current()
+    detail = check_id
+    if report.get("behavior"):
+        name = "presubmit / truegreen / maker-checker"
+        jobs = github(f"repos/{repo}/commits/{head}/check-runs?filter=latest&app_id={APP}&check_name={quote(name)}")
+        job_record, = jobs["check_runs"]
+        require(jobs["total_count"] == 1 and job_record["name"] == name
+                and job_record["app"]["id"] == APP and job_record["head_sha"] == head
+                and json.loads(job_record["external_id"])["run"] == run["name"],
+                "unmatched detailed job")
+        detail = int(job_record["id"])
+    proof = behavior_proof(report, repo, pr, base, head, path, blob, detail)
+    for cell in report.get("cells", []):
+        if cell.get("cell") == "4" and cell.get("status") != "SKIPPED":
+            counts = [cell.get(k) for k in ("passed", "failed", "skipped")]
+            require(all(type(x) is int and x >= 0 for x in counts), "invalid counts")
+            proof += f"Candidate tests passed {counts[0]}, failed {counts[1]}, skipped {counts[2]}.\n\n"
     body = (f"{MARKER}\n### TrueGreen advisory\n\n"
             f"The guest reported `{verdict}` for [this presubmit](https://github.com/{repo}/runs/{check_id}). "
             f"{scope}{omissions}\n\n"
-            f"Base `{base}` | Candidate `{head}` | Tested merge `{merge}`\n\n"
+            f"{proof}Base `{base}` | Candidate `{head}` | Tested merge `{merge}`\n\n"
             f"Preset blob `{blob}` | Run `{uid}` | Attempt {attempt}. This summary grants no approval.")
     return body, current, report
 

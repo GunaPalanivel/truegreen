@@ -1557,7 +1557,7 @@ def test_protected_contract_outlives_weak_assertion(tmp_path, bundled_runner):
         "cart.py": _BASE_CART_PY,
         "test_cart.py": _BASE_TEST_CART_PY.replace("== 90", "> 0"),
         ".chainguard/truegreen_contract.py":
-            "from cart import calc_total\ndef verify(): return calc_total(100, 10) == 90\n",
+            "ENFORCE = True\nfrom cart import calc_total\ndef verify(): return calc_total(100, 10) == 90\n",
     }, {"cart.py": _BASE_CART_PY.replace("price - discount", "price")})
     result = _run_bundled_check(repo, base, bundled_runner)
     assert result.report["verdict"] == "CONTRACT_BREAK"
@@ -1591,3 +1591,32 @@ def test_candidate_cannot_replace_contract(tmp_path, bundled_runner):
     }, {path: "def verify(): return False\n"})
     result = _run_bundled_check(repo, base, bundled_runner)
     assert result.report["verdict"] == "HARNESS_INTEGRITY_VIOLATION"
+
+
+def test_unconfigured_prior_assertion_replay(tmp_path, bundled_runner):
+    original = (
+        "import unittest\nfrom cart import label\nclass TestLabel(unittest.TestCase):\n"
+        "    def testLabel(self): self.assertEqual(label(), 'Total 90')\n"
+    )
+    repo, old, base = _create_repo_base_head(tmp_path, {
+        "cart.py": "def label(): return 'Total 90'\n", "test_cart.py": original,
+    }, {"test_cart.py": original.replace("assertEqual(label(), 'Total 90')",
+                                         "assertTrue(label().startswith('Total'))")})
+    _write_files(repo, {"cart.py": "def label(): return 'Total 80'\n"})
+    _git(repo, "commit", "-am", "price change")
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "BEHAVIOR_DRIFT"
+    assert old[:12] in result.report["violations"][0]["message"]
+
+
+def test_advisory_behavior_pair(tmp_path, bundled_runner):
+    repo, base, _ = _create_repo_base_head(tmp_path, {
+        "cart.py": _BASE_CART_PY,
+        "test_cart.py": _BASE_TEST_CART_PY.replace("== 90", "> 0"),
+        ".chainguard/truegreen_contract.py":
+            "from cart import calc_total\ndef observe(): return str(calc_total(100,10))\n",
+    }, {"cart.py": _BASE_CART_PY.replace("price - discount", "price")})
+    report = _run_bundled_check(repo, base, bundled_runner).report
+    assert report["exit_code"] == 0
+    assert report["behavior"] == {"expected": "90", "observed": "100", "mode": "advisory"}
+    assert "advisory" in report["verdict_reason"].lower()
