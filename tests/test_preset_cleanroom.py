@@ -278,7 +278,8 @@ def _run_preset(
         if not k.startswith(("CHECKMATE_", "CHAINGUARD_", "CG_"))
     }
     env["CHAINGUARD_BASE_REVISION"] = base_rev
-    env["TMPDIR"] = runner.default_vars.get("TMPDIR", "/var/tmp")
+    # Concurrent presets must not overwrite each other's truegreen_runner.py.
+    env["TMPDIR"] = str(runner.script_path.parent)
     env["CHECKMATE_RUN_HEAD_TESTS"] = runner.default_vars.get(
         "CHECKMATE_RUN_HEAD_TESTS", "true"
     )

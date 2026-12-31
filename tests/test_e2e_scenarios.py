@@ -277,7 +277,8 @@ def _clean_check_env(base_rev: str, runner: BundledCheckRunner, extra_env: dict[
         if not k.startswith(("CHECKMATE_", "CHAINGUARD_", "CG_"))
     }
     env["CHAINGUARD_BASE_REVISION"] = base_rev
-    env["TMPDIR"] = runner.default_vars.get("TMPDIR", "/var/tmp")
+    # Concurrent presets must not overwrite each other's truegreen_runner.py.
+    env["TMPDIR"] = str(runner.script_path.parent)
     env["CHECKMATE_RUN_HEAD_TESTS"] = runner.default_vars.get("CHECKMATE_RUN_HEAD_TESTS", "true")
     env["CHECKMATE_ALLOW_SPEC_LABEL"] = runner.default_vars.get("CHECKMATE_ALLOW_SPEC_LABEL", "spec-change")
     env["CHECKMATE_PR_LABELS"] = ""
