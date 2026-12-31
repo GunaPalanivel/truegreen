@@ -1503,3 +1503,35 @@ def test_e2e_git_mv_src_module_with_spec_change_exits_zero(
     assert res.report["verdict"] in {"PASS", "PASS_NEW_API"}
     assert isinstance(res.report.get("approval"), dict)
     assert res.report["approval"]["status"] == "approved"
+
+
+@pytest.mark.parametrize("mode", ["repair", "test_only", "no_head", "skipped", "hollow"])
+def test_reverse_text_stream_failure_requires_head_pass(
+    tmp_path: Path, bundled_runner: BundledCheckRunner, mode: str
+) -> None:
+    original = "import io\ndef write_label(text):\n    return io.BytesIO().write(text)\n"
+    fixed = original.replace("write(text)", "write(text.encode())")
+    base_test = "from printer import write_label\ndef test_available():\n    assert callable(write_label)\n"
+    body = "assert write_label('abc') == 3"
+    if mode == "test_only":
+        body = "assert io.BytesIO().write('abc' if not printer.fixed else b'abc') == 3"
+        original += "fixed = False\n"
+        fixed += "fixed = True\n"
+    if mode == "skipped":
+        body = "if getattr(printer, 'fixed', False): pytest.skip()\n    " + body
+        fixed += "fixed = True\n"
+    if mode == "hollow":
+        body = "write_label('abc')"
+    repo, base, _ = _create_repo_base_head(tmp_path, {
+        "printer.py": original, "tests/test_ready.py": base_test,
+    }, {
+        "printer.py": fixed,
+        "tests/test_printer.py": "import io, pytest, printer\nfrom printer import write_label\n"
+                                 "def test_write():\n    " + body + "\n",
+    })
+    env = {"CHECKMATE_RUN_HEAD_TESTS": "false"} if mode == "no_head" else {}
+    result = _run_bundled_check(repo, base, bundled_runner, extra_env=env)
+    if mode == "repair":
+        assert result.report["verdict"] == "PASS", result.stdout
+    else:
+        assert "RUBBER_STAMP_TEST" in result.violation_verdicts, result.stdout

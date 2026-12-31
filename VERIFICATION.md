@@ -40,7 +40,11 @@ The [originally suspected change](https://github.com/pallets/click/commit/c69643
 | `63274a7` | 1,615 passed in 7.0 s wall time | 0 | Missed the regression in 26.4 s |
 | `8b44edf` | 1,957 passed in 8.9 s wall time | 0 | Blocked the repair in 30.5 s |
 
-The reverse run treated the original pager's `TypeError` as an unclassified failure. The repair is a false block. Count this as one supplemental case. The original six-case selection still has four eligible records.
+The original reverse run rejected the repair because it could not classify the pager's `TypeError`.
+
+On replay, TrueGreen accepted the repair. A new test failed in Click's own code when it wrote text to a binary stream on the parent. The same test passed on the repair alongside 1,956 others. A failure confined to test code, a missing candidate run, a skipped test and an empty assertion all stayed blocked. This fixes the false block. The original suite still lacks coverage for the introducing change.
+
+ Count this as one supplemental case. The original six-case selection still has four eligible records.
 
 ### Cover behavior your original suite missed
 

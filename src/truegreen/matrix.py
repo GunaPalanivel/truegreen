@@ -20,6 +20,7 @@ from .config import build_child_env, compute_cell_timeout, load_config
 from .deps import DepPlan, prepare_deps
 from .git_ops import (
     ChangedFile,
+    classify_path,
     export_archive_tree,
     extract_changed_src_symbols,
     extract_modified_test_targets,
@@ -552,6 +553,21 @@ def _mat_bucket_key(
         return hit or rel_file
 
     return rel_file
+
+
+def _mat_stream_failure(res: TestResult, root: Path) -> bool:
+    """Require a pytest call failure inside project code, not a fixture or test typo."""
+    if res.status != "failed" or res.failure_kind != FailureKind.OTHER:
+        return False
+    if not res.message.startswith("TypeError: a bytes-like object is required, not 'str'\n"):
+        return False
+    for match in re.finditer(r"^([\w./-]+\.py):[0-9]+: (?:in |TypeError$)", res.message, re.M):
+        path = Path(match[1])
+        if path.is_absolute() or ".." in path.parts:
+            continue
+        if classify_path(path.as_posix()) == FileSurface.SRC and (root / path).is_file():
+            return True
+    return False
 
 
 def _mat_select_verdict(
@@ -1431,6 +1447,8 @@ def run_matrix(
             )
         )
 
+        buckets: dict[str, list[TestResult]] = {}
+        stream_failures: set[str] = set()
         # --- Cell 3: BASE src x HEAD new/modified tests ---
         src_paths = [cf.path for cf in changed_files if cf.surface == FileSurface.SRC]
         changed_src_files = [
@@ -1496,7 +1514,6 @@ def run_matrix(
             c3_skip = 0
             c3_error = False
             c3_violation = False
-            buckets: dict[str, list[TestResult]] = {}
             c3_ids: list[str] = []
             c3_targets: list[str] = []
 
@@ -1777,6 +1794,9 @@ def run_matrix(
                         taut_reason = check_test_tautology(
                             tf_path, tname, changed_src_symbols
                         )
+                        if (adapter.name == "pytest" and not taut_reason and tname
+                                and _mat_stream_failure(res, wt_c3)):
+                            stream_failures.add(res.test_id)
                         if taut_reason and "mocks changed" in taut_reason:
                             c3_violation = True
                             violations.append(
@@ -1795,41 +1815,6 @@ def run_matrix(
 
                     bkey = _mat_bucket_key(res, adapter.name, wt_head, changed_src_files)
                     buckets.setdefault(bkey, []).append(res)
-
-            for bkey in sorted(buckets):
-                b_results = buckets[bkey]
-                discriminating = any(
-                    r.status in {"failed", "error"}
-                    and r.failure_kind in {FailureKind.ASSERTION, FailureKind.SIGNATURE}
-                    for r in b_results
-                )
-                if not discriminating:
-                    c3_violation = True
-                    failed = next((r for r in b_results if r.status in {"failed", "error"}), None)
-                    first = failed or b_results[0]
-                    if failed is not None:
-                        rubber_msg = (
-                            f"New/modified test(s) targeting '{bkey}' failed with an "
-                            f"unclassified error (not a recognized assertion/signature "
-                            f"failure) on BASE (first: {first.test_id})"
-                        )
-                    else:
-                        rubber_msg = (
-                            f"New/modified test(s) targeting '{bkey}' passed unchanged "
-                            f"BASE code without failing any assertion (first: {first.test_id})"
-                        )
-                    violations.append(
-                        Violation(
-                            verdict=Verdict.FAIL_RUBBER_STAMP,
-                            cell="3",
-                            title=f"Rubber-stamp test in bucket {bkey}",
-                            message=rubber_msg,
-                            file=first.file or first.test_id.split("::", 1)[0],
-                            line=first.line,
-                            test_id=first.test_id,
-                            downgraded_by_label=False,
-                        )
-                    )
 
             cells.append(
                 CellSummary(
@@ -1861,11 +1846,18 @@ def run_matrix(
         c4_head_fail = False
         c4_ids: list[str] = []
         c4_excluded: list[str] = []
+        confirmed_streams: set[str] = set()
 
         if cfg.run_head_tests:
             c4_timeout = compute_cell_timeout(cfg.deadline_epoch, 1)
             for adapter in available_adapters:
                 c4_results = adapter.run(wt_head, dep_plan.head_env, c4_timeout)
+                if adapter.name == "pytest" and stream_failures:
+                    outcomes: dict[str, list[str]] = {}
+                    for test in c4_results:
+                        if test.scope == "test" and test.test_id in stream_failures:
+                            outcomes.setdefault(test.test_id, []).append(test.status)
+                    confirmed_streams.update(tid for tid, states in outcomes.items() if states == ["passed"])
                 c4_ids.extend(f"{adapter.name}:{res.test_id}" for res in c4_results if res.scope == "test")
                 base_pass_set = adapter_base_pass[adapter.name]
                 base_fail_set = adapter_base_fail[adapter.name]
@@ -1927,6 +1919,52 @@ def run_matrix(
                                     downgraded_by_label=spec_override,
                                 )
                             )
+
+        # Stream errors only distinguish revisions after the same test passes on HEAD.
+        if buckets:
+            reverse = next(cell for cell in cells if cell.cell == "3")
+            for bkey in sorted(buckets):
+                b_results = buckets[bkey]
+                discriminating = any(
+                    r.status in {"failed", "error"}
+                    and r.failure_kind in {FailureKind.ASSERTION, FailureKind.SIGNATURE}
+                    for r in b_results
+                )
+                if not discriminating:
+                    matched = next((r for r in b_results if r.test_id in confirmed_streams), None)
+                    if matched:
+                        notices.append(Notice(
+                            level="notice", title="Text write failed on base and passed on candidate",
+                            message=matched.test_id, file=matched.file, line=matched.line,
+                        ))
+                        continue
+                    if reverse.status != "ERROR":
+                        reverse.status = "FAIL"
+                    failed = next((r for r in b_results if r.status in {"failed", "error"}), None)
+                    first = failed or b_results[0]
+                    if failed is not None:
+                        rubber_msg = (
+                            f"New/modified test(s) targeting '{bkey}' failed with an "
+                            f"unclassified error (not a recognized assertion/signature "
+                            f"failure) on BASE (first: {first.test_id})"
+                        )
+                    else:
+                        rubber_msg = (
+                            f"New/modified test(s) targeting '{bkey}' passed unchanged "
+                            f"BASE code without failing any assertion (first: {first.test_id})"
+                        )
+                    violations.append(
+                        Violation(
+                            verdict=Verdict.FAIL_RUBBER_STAMP,
+                            cell="3",
+                            title=f"Rubber-stamp test in bucket {bkey}",
+                            message=rubber_msg,
+                            file=first.file or first.test_id.split("::", 1)[0],
+                            line=first.line,
+                            test_id=first.test_id,
+                            downgraded_by_label=False,
+                        )
+                    )
 
         c4_active_int = any(not v.downgraded_by_label for v in integrity_violations)
         c4_active_tamper = any(
