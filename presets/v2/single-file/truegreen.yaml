@@ -9746,6 +9746,11 @@ checks:
 
                   verdict, exit_code = _mat_select_verdict(violations, new_api_ids)
                   directive = _mat_build_directive(verdict, violations)
+                  if verdict == Verdict.PASS and exec_src_diff and not test_files and not violations:
+                      directive = (
+                          "No changed tests to run against the original code. "
+                          f"Check a boundary case for {src_paths[0]} against its documented behavior."
+                      )
                   return MatrixReport(
                       verdict=verdict,
                       exit_code=exit_code,

@@ -1537,3 +1537,16 @@ def test_reverse_text_stream_failure_requires_head_pass(
         assert result.report["verdict"] == "PASS", result.stdout
     else:
         assert "RUBBER_STAMP_TEST" in result.violation_verdicts, result.stdout
+
+def test_source_only_pass_explains_the_missing_comparison(tmp_path, bundled_runner):
+    repo, base, _ = _create_repo_base_head(
+        tmp_path,
+        {"labels.py": "def normalize(text): return ' '.join(text.split())\n",
+         "tests/test_labels.py": "from labels import normalize\ndef test_name(): assert normalize('A B') == 'A B'\n"},
+        {"labels.py": "def normalize(text): return text.strip()\n"},
+        name="source-only-label",
+    )
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "PASS"
+    assert "No changed tests" in result.report["verdict_reason"]
+    assert "labels.py" in result.report["verdict_reason"]
