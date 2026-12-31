@@ -154,6 +154,12 @@ In an offline replay of [MarkupSafe 3.0.2](https://github.com/pallets/markupsafe
 
 A separate replay of the [historical whitespace regression](https://github.com/pallets/markupsafe/pull/413) passed all 36 active tests. TrueGreen missed it. The [later upstream test](https://github.com/pallets/markupsafe/pull/418) failed on the regression and passed on the repair. Adding that test to the base in a separate control let TrueGreen catch the change. Only the control had that coverage.
 
+### Hosted MarkupSafe fork
+
+We copied the Python preset into a [fork of MarkupSafe](https://github.com/GunaPalanivel/markupsafe/pull/1). The [historical replay](https://github.com/GunaPalanivel/markupsafe/runs/164012260047) passed despite extra whitespace. With the later upstream test on the base, [the same behavior failed](https://github.com/GunaPalanivel/markupsafe/runs/164012234277) and [the repair passed](https://github.com/GunaPalanivel/markupsafe/runs/164013233852).
+
+In a separate planted regression, a plain text export displayed `Stone &amp; Co` instead of `Stone & Co`. All 36 active candidate tests passed after we edited the expected output. [The original assertion failed](https://github.com/GunaPalanivel/markupsafe/runs/164012865793) at `tests/test_markupsafe.py:72`. [The repair](https://github.com/GunaPalanivel/markupsafe/runs/164013236887) passed all 36 original and 37 candidate tests. Each job skipped 17 tests. All five runs used preset blob `7119f02da33c6becd7a45ded736fd77146b3188e`. We installed the preset ourselves.
+
 ### Double discount with v2
 
 In [demo PR #4](https://github.com/GunaPalanivel/truegreen-demo/pull/4), we deliberately applied a 10% discount twice. All seven edited tests passed at `cf54a57`. The [original test](https://github.com/GunaPalanivel/truegreen-demo/runs/163826240342) expected 90 and got 81. The agent read the failure through Checks MCP. A new test for three items at 41 each returned 100 instead of 111 before the repair.
