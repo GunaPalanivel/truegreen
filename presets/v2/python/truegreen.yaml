@@ -6460,6 +6460,13 @@ checks:
 
                       if action == "output" and output:
                           test_outputs.setdefault(key, []).append(output)
+                          if ev.get("OutputType") == "error":
+                              pair = re.fullmatch(
+                                  r"\s*[^\n]+\.go:\d+: Expected (0|[1-9]\d*) for .+, got (0|[1-9]\d*)\s*",
+                                  output,
+                              )
+                              if pair and pair[1] != pair[2]:
+                                  comparisons.add(key)
                           # A single t.Errorf can span separate JSON events. Ignore t.Log output.
                           continuation = ev.get("OutputType") == "error-continue"
                           if key in pending_got and continuation and re.match(r"\s*want:\s*\S", output):
@@ -6863,6 +6870,11 @@ checks:
               found: list[str] = []
               for root, dirs, files in os.walk(wt_dir):
                   dirs[:] = sorted(d for d in dirs if d not in _NODE_IGNORED_DIRS)
+          CHECKMATE_EOF
+      - name: load-5
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   root_path = Path(root)
                   for fname in sorted(files):
                       rel = (root_path / fname).relative_to(wt_dir).as_posix()
@@ -6873,11 +6885,6 @@ checks:
 
           def _node_declared_tool(wt_dir: Path) -> Optional[str]:
               pkg_json = wt_dir / "package.json"
-          CHECKMATE_EOF
-      - name: load-5
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               if not pkg_json.is_file():
                   return None
               try:
@@ -8568,6 +8575,11 @@ checks:
                           wt_head,
                           wt_base,
                           changed_files,
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           cfg.runner,
                           cfg.test_cmd,
                           cfg.junit_path,
@@ -8578,11 +8590,6 @@ checks:
                           cell="1",
                           title="Invalid runner configuration",
                           message=str(exc),
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           downgraded_by_label=False,
                       )
                       return MatrixReport(
