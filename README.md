@@ -81,7 +81,7 @@ python -m pytest demo/tests/test_cart.py -q
 CHAINGUARD_BASE_REVISION=origin/main PYTHONPATH=src python -m truegreen
 ```
 
-Inside a Chainguard Workspaces guest, use `run-ci` to run the configured checks. For a pushed commit, see [Inspect and run checks with chainctl](https://www.chainguard.dev/docs/chainguard/checks/inspect-and-run-checks).
+For local feedback, use the [pre-push hook](VERIFICATION.md#pre-push-checks). In a [Chainguard Workspace](VERIFICATION.md#run-in-a-chainguard-workspace), set an explicit base in the disposable Check configuration before running `run-ci maker-checker`. For a pushed commit, see [Inspect and run checks with chainctl](https://www.chainguard.dev/docs/chainguard/checks/inspect-and-run-checks).
 
 ## Project status
 
