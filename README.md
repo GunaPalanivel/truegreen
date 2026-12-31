@@ -112,6 +112,10 @@ Without a contract, a source-only Python change can still trigger a limited hist
 
 The trusted PR summary links a repair only when the immediately preceding commit has a matching observation from the same PR, base and preset. It skips unrelated or ambiguous runs.
 
+### When a stronger test passes both versions
+
+For one edited pytest file and one edited Python source file, a passing reverse comparison can leave a question. Would the new test catch a real mistake? When exactly one active case passes all four comparisons, TrueGreen can bypass one newly added compiled regular expression deletion in temporary copies. It accepts the added coverage only if the original test still passes and the edited test fails an assertion on that same fault. The report identifies the test, file and line. A timeout, missing result or unrelated error cannot clear the finding. This limited check does not establish that every passing rewrite is useful.
+
 ## Measure one weakened assertion
 
 Run [probe_mutation.py](scripts/probe_mutation.py) offline from a disposable downstream checkout. Supply a base commit, a revision changing one Python test file and a separate revision changing one Python source file from that base. The last argument selects one pytest test.

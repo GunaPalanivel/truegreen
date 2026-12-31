@@ -8494,15 +8494,70 @@ checks:
 
 
 
-          def run_matrix(
-              cfg: TruegreenConfig,
-              base_env: Mapping[str, str] | None = None,
-          ) -> MatrixReport:
+          def _mat_cleanup_fault(cfg, env, work, adapter, child, source, test_id):
           CHECKMATE_EOF
       - name: load-6
         shell: bash
         script: |
           cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
+              """Try one new regex deletion as an identity operation in disposable exports."""
+              if cfg.deadline_epoch and cfg.deadline_epoch - time.time() < 30:
+                  return None
+              try:
+                  before, after = work / "fault-base", work / "fault-head"
+                  for root, rev in ((before, cfg.base_rev), (after, cfg.head_rev)):
+                      export_archive_tree(cfg.repo_root, rev, root, tmp_root=work, env=env)
+                      if (root / source).is_symlink() or not (root / source).resolve().is_relative_to(root.resolve()):
+                          return None
+                  data = (after / source).read_bytes()
+                  tree = ast.parse(data)
+                  existing = {ast.dump(n) for n in ast.walk(ast.parse((before / source).read_bytes()))
+                              if isinstance(n, ast.Call)}
+                  patterns = {n.targets[0].id for n in tree.body
+                              if isinstance(n, ast.Assign) and len(n.targets) == 1
+                              and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Call)
+                              and isinstance(n.value.func, ast.Attribute) and n.value.func.attr == "compile"
+                              and isinstance(n.value.func.value, ast.Name) and n.value.func.value.id == "re"}
+                  call = next((n.value for n in ast.walk(tree)
+                               if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
+                               and isinstance(n.value.func, ast.Attribute) and n.value.func.attr == "sub"
+                               and isinstance(n.value.func.value, ast.Name) and n.value.func.value.id in patterns
+                               and not n.value.keywords and len(n.value.args) == 2
+                               and isinstance(n.value.args[0], ast.Constant) and n.value.args[0].value == ""
+                               and isinstance(n.value.args[1], ast.Name)
+                               and n.value.lineno == n.value.end_lineno and ast.dump(n.value) not in existing), None)
+                  if call is None:
+                      return None
+                  lines = data.splitlines(keepends=True)
+                  line = lines[call.lineno - 1]
+                  lines[call.lineno - 1] = (line[:call.col_offset] + call.args[1].id.encode()
+                                            + line[call.end_col_offset:])
+                  old_tests = prepare_cell2_tree(after, before, dest_dir=work / "fault-old-tests")
+                  for root, expected in ((old_tests, "passed"), (after, "failed")):
+                      if cfg.deadline_epoch and cfg.deadline_epoch - time.time() < 15:
+                          return None
+                      file = root / source
+                      if file.is_symlink() or not file.resolve().is_relative_to(root.resolve()):
+                          return None
+                      file.write_bytes(b"".join(lines))
+                      results = adapter.run(root, child, 10, [test_id])
+                      if len(results) != 1 or results[0].test_id != test_id or results[0].status != expected:
+                          return None
+                      if expected == "failed" and results[0].failure_kind != FailureKind.ASSERTION:
+                          return None
+                  return Notice("notice", "Edited test caught a cleanup fault",
+                                f"{test_id} passed before the probe. Bypassing {call.func.value.id}.sub "
+                                "in a temporary copy passed the old test and failed the edited assertion.",
+                                file=source, line=call.lineno)
+              except (OSError, RuntimeError, SyntaxError, ValueError, subprocess.SubprocessError):
+                  return None
+
+
+
+          def run_matrix(
+              cfg: TruegreenConfig,
+              base_env: Mapping[str, str] | None = None,
+          ) -> MatrixReport:
               eff_env = os.environ if base_env is None else base_env
               approval = None
               spec_override = False
@@ -9202,10 +9257,13 @@ checks:
                   c2_skip = 0
                   c2_had_error = contract is not None and contract.cell == "2" and contract.verdict == Verdict.ERROR_HARNESS
                   c2_ids: list[str] = []
+                  cleanup_passes = set()
                   c2_excluded: list[str] = []
 
                   for adapter in available_adapters:
                       c2_results = adapter.run(wt_c2, dep_plan.head_env, c2_timeout)
+                      if adapter.name == "pytest":
+                          cleanup_passes = {r.test_id for r in c2_results if r.status == "passed"}
                       c2_ids.extend(f"{adapter.name}:{res.test_id}" for res in c2_results if res.scope == "test")
                       base_pass_set = adapter_base_pass[adapter.name]
                       base_fail_set = adapter_base_fail[adapter.name]
@@ -9761,8 +9819,15 @@ checks:
                               outcomes: dict[str, list[str]] = {}
                               for test in c4_results:
                                   if test.scope == "test" and test.test_id in stream_failures:
+          CHECKMATE_EOF
+      - name: load-7
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                       outcomes.setdefault(test.test_id, []).append(test.status)
                               confirmed_streams.update(tid for tid, states in outcomes.items() if states == ["passed"])
+                          if adapter.name == "pytest":
+                              cleanup_passes.intersection_update(r.test_id for r in c4_results if r.status == "passed")
                           c4_ids.extend(f"{adapter.name}:{res.test_id}" for res in c4_results if res.scope == "test")
                           base_pass_set = adapter_base_pass[adapter.name]
                           base_fail_set = adapter_base_fail[adapter.name]
@@ -9827,11 +9892,6 @@ checks:
 
                   # Stream errors only distinguish revisions after the same test passes on HEAD.
                   if buckets:
-          CHECKMATE_EOF
-      - name: load-7
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                       reverse = next(cell for cell in cells if cell.cell == "3")
                       for bkey in sorted(buckets):
                           b_results = buckets[bkey]
@@ -9848,6 +9908,21 @@ checks:
                                       message=matched.test_id, file=matched.file, line=matched.line,
                                   ))
                                   continue
+                              active = [r for r in b_results if r.status != "skipped"]
+                              if (cfg.run_head_tests and not violations and len(buckets) == 1
+                                      and len(active) == 1 and active[0].status == "passed"
+                                      and len(src_paths) == 1 and bkey == src_paths[0] and bkey.endswith(".py")
+                                      and len(test_files) == 1 and test_files[0].status == "M"
+                                      and active[0].test_id in cleanup_passes
+                                      and active[0].test_id in adapter_base_pass.get("pytest", set())):
+                                  probe = _mat_cleanup_fault(
+                                      cfg, eff_env, work_root,
+                                      next(a for a in available_adapters if a.name == "pytest"),
+                                      dep_plan.head_env, bkey, active[0].test_id,
+                                  )
+                                  if probe:
+                                      notices.append(probe)
+                                      continue
                               if reverse.status != "ERROR":
                                   reverse.status = "FAIL"
                               failed = next((r for r in b_results if r.status in {"failed", "error"}), None)

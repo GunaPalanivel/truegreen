@@ -1620,3 +1620,26 @@ def test_advisory_behavior_pair(tmp_path, bundled_runner):
     assert report["exit_code"] == 0
     assert report["behavior"] == {"expected": "90", "observed": "100", "mode": "advisory"}
     assert "advisory" in report["verdict_reason"].lower()
+
+
+@pytest.mark.parametrize("meaningful", [True, False])
+def test_new_cleanup_step_requires_a_discriminating_assertion(tmp_path, bundled_runner, meaningful):
+    base = "import re\nclean = re.compile('!')\ndef render(text):\n    return text.replace('!', '')\n"
+    head = "import re\nclean = re.compile('!')\ndef render(text):\n    result = clean.sub('', text)\n    return result\n"
+    assertion = "== 'hello'" if meaningful else "!= 'unrelated'"
+    suite = (
+        "import pytest\nfrom render import render\n"
+        "@pytest.mark.parametrize('value', ['hello', pytest.param('skip', marks=pytest.mark.skip)])\n"
+        "def test_render(value): "
+    )
+    repo, rev, _ = _create_repo_base_head(tmp_path, {
+        "render.py": base,
+        "test_render.py": suite + "assert render(value) == 'hello'\n",
+    }, {
+        "render.py": head,
+        "test_render.py": suite + f"assert render(value + '!') {assertion}\n",
+    })
+    report = _run_bundled_check(repo, rev, bundled_runner).report
+    assert report["verdict"] == ("PASS" if meaningful else "RUBBER_STAMP_TEST")
+    if meaningful:
+        assert any("fault" in item["title"] for item in report["notices"])
