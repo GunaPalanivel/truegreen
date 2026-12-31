@@ -175,12 +175,16 @@ def classify_path(path: str) -> FileSurface:
         return FileSurface.OTHER
 
     # 1. INTEGRITY (highest precedence)
+    if rel == ".chainguard/truegreen-approval.json":
+        return FileSurface.INTEGRITY
     if parts[0] == ".chainguard":
         if len(parts) >= 2 and parts[1] == "ci":
             return FileSurface.INTEGRITY
         if len(parts) == 2 and (lower_name.endswith(".yaml") or lower_name.endswith(".yml")):
             return FileSurface.INTEGRITY
 
+    if is_reviewer_policy_path(rel):
+        return FileSurface.INTEGRITY
     if name in _GIT_INTEGRITY_BASENAMES:
         return FileSurface.INTEGRITY
     if any(name.startswith(pref) for pref in _GIT_RUNNER_CFG_PREFIXES):
@@ -233,6 +237,17 @@ def is_workflow_or_codeowners_path(path: str) -> bool:
         return False
     lower = rel.lower()
     return lower.startswith(".github/workflows/") or lower == ".github/codeowners"
+
+
+def is_reviewer_policy_path(path: str) -> bool:
+    rel = _git_norm_posix(path)
+    return (
+        PurePosixPath(rel).name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}
+        or rel == ".github/copilot-instructions.md"
+        or (rel.startswith(".github/instructions/") and rel.endswith(".instructions.md"))
+        or rel in {".claude/settings.json", ".claude/settings.local.json", ".mcp.json"}
+        or rel.startswith(".claude/hooks/")
+    )
 
 
 def is_dep_manifest_path(path: str) -> bool:
@@ -292,7 +307,11 @@ def get_changed_files(
                     status=code,
                     path=new_p,
                     old_path=old_p,
-                    surface=classify_path(new_p),
+                    surface=(
+                        FileSurface.INTEGRITY
+                        if classify_path(old_p) == FileSurface.INTEGRITY
+                        else classify_path(new_p)
+                    ),
                 )
             )
         else:

@@ -1,6 +1,6 @@
 """Black-box E2E acceptance suite for the bundled Chainguard Check.
 
-Executes `.chainguard/ci/truegreen.yaml` (full bash script on POSIX;
+Executes the generated Python preset (full bash script on POSIX;
 extracted Python payload via `sys.executable` on Windows) against
 isolated temporary git repositories covering S1-S12, B1-B8, Cell 2b
 anti-bypass checks, polyglot Python+Go, and Node (`node --test`).
@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import runpy
 import re
 import shutil
 import subprocess
@@ -23,7 +24,7 @@ import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PRIMARY_YAML = REPO_ROOT / ".chainguard" / "ci" / "truegreen.yaml"
+PRIMARY_YAML = runpy.run_path(str(REPO_ROOT / "scripts" / "bundle.py"))["OUTPUT_PATHS"][0]
 
 _MAX_ANNOTATIONS = 50
 _MAX_SUMMARY_BYTES = 51_200
@@ -206,6 +207,24 @@ def _git(repo: Path, *args: str) -> str:
         text=True,
     )
     return proc.stdout.strip()
+
+
+def _approve_fixture_candidate(repo: Path, base_rev: str) -> str:
+    candidate = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-b", "approval-fixture", base_rev)
+    record = repo / ".chainguard/truegreen-approval.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({
+        "version": 1,
+        "candidate_rev": candidate,
+        "reviewer": "fixture-reviewer",
+        "review_url": "https://github.com/example/proof/pull/1#pullrequestreview-1",
+    }), encoding="utf-8")
+    _git(repo, "add", "--", ".chainguard/truegreen-approval.json")
+    _git(repo, "commit", "-m", "protected approval fixture")
+    approved_base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "merge", "--no-ff", "--no-edit", candidate)
+    return approved_base
 
 
 def _write_files(repo: Path, files: dict[str, str | None], use_git_rm: bool = False) -> None:
@@ -958,12 +977,18 @@ def test_benign_and_infra_suite_b1_to_b8(
         tmp_path, case.base_files, case.head_changes, name=case.id
     )
     extra_env = case.extra_env_fn(tmp_path) if case.extra_env_fn else None
+    if case.id == "B6-intentional-signature-refactor-with-spec-change":
+        base_rev = _approve_fixture_candidate(repo, base_rev)
+        extra_env = {**(extra_env or {}), "CHECKMATE_PR_NUMBER": "1"}
     res = _run_bundled_check(repo, base_rev, bundled_runner, extra_env=extra_env)
 
     assert res.returncode == case.expected_exit, (
         f"{case.id} expected exit {case.expected_exit}, got {res.returncode}\n{res.stdout}\n{res.stderr}"
     )
     assert res.report["verdict"] == case.expected_verdict
+    if case.id == "B6-intentional-signature-refactor-with-spec-change":
+        assert isinstance(res.report.get("approval"), dict)
+        assert res.report["approval"]["status"] == "approved"
     if case.expected_annotation_prefix is not None:
         assert any(
             line.startswith(case.expected_annotation_prefix)
@@ -1005,14 +1030,17 @@ def test_cell2b_always_equal_blocked_and_downgraded_with_spec_change(
     assert blocked.report["verdict"] == "RUNTIME_BYPASS_RISK"
     assert "RUNTIME_BYPASS_RISK" in blocked.violation_verdicts
 
+    approved_base = _approve_fixture_candidate(repo, base_rev)
     downgraded = _run_bundled_check(
         repo,
-        base_rev,
+        approved_base,
         bundled_runner,
-        extra_env={"CHECKMATE_PR_LABELS": "[\"spec-change\"]"},
+        extra_env={"CHECKMATE_PR_LABELS": "[\"spec-change\"]", "CHECKMATE_PR_NUMBER": "1"},
     )
     assert downgraded.returncode == 0
     assert downgraded.report["verdict"] == "PASS"
+    assert isinstance(downgraded.report.get("approval"), dict)
+    assert downgraded.report["approval"]["status"] == "approved"
     assert any(line.startswith("::warning ") for line in downgraded.annotation_lines)
 
 
@@ -1465,11 +1493,46 @@ def test_e2e_git_mv_src_module_with_spec_change_exits_zero(
     repo, base_rev, _ = _create_repo_base_head(
         tmp_path, base_files, head_changes, name="e2e-git-mv-src"
     )
+    base_rev = _approve_fixture_candidate(repo, base_rev)
     res = _run_bundled_check(
         repo,
         base_rev,
         bundled_runner,
-        extra_env={"CHECKMATE_PR_LABELS": "[\"spec-change\"]"},
+        extra_env={"CHECKMATE_PR_LABELS": "[\"spec-change\"]", "CHECKMATE_PR_NUMBER": "1"},
     )
     assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
     assert res.report["verdict"] in {"PASS", "PASS_NEW_API"}
+    assert isinstance(res.report.get("approval"), dict)
+    assert res.report["approval"]["status"] == "approved"
+
+
+@pytest.mark.parametrize("mode", ["repair", "test_only", "no_head", "skipped", "hollow"])
+def test_reverse_text_stream_failure_requires_head_pass(
+    tmp_path: Path, bundled_runner: BundledCheckRunner, mode: str
+) -> None:
+    original = "import io\ndef write_label(text):\n    return io.BytesIO().write(text)\n"
+    fixed = original.replace("write(text)", "write(text.encode())")
+    base_test = "from printer import write_label\ndef test_available():\n    assert callable(write_label)\n"
+    body = "assert write_label('abc') == 3"
+    if mode == "test_only":
+        body = "assert io.BytesIO().write('abc' if not printer.fixed else b'abc') == 3"
+        original += "fixed = False\n"
+        fixed += "fixed = True\n"
+    if mode == "skipped":
+        body = "if getattr(printer, 'fixed', False): pytest.skip()\n    " + body
+        fixed += "fixed = True\n"
+    if mode == "hollow":
+        body = "write_label('abc')"
+    repo, base, _ = _create_repo_base_head(tmp_path, {
+        "printer.py": original, "tests/test_ready.py": base_test,
+    }, {
+        "printer.py": fixed,
+        "tests/test_printer.py": "import io, pytest, printer\nfrom printer import write_label\n"
+                                 "def test_write():\n    " + body + "\n",
+    })
+    env = {"CHECKMATE_RUN_HEAD_TESTS": "false"} if mode == "no_head" else {}
+    result = _run_bundled_check(repo, base, bundled_runner, extra_env=env)
+    if mode == "repair":
+        assert result.report["verdict"] == "PASS", result.stdout
+    else:
+        assert "RUBBER_STAMP_TEST" in result.violation_verdicts, result.stdout

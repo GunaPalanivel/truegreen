@@ -1,6 +1,6 @@
 """Step 8 Best Save demo E2E test and offline external ground-truth calibration.
 
-Executes the bundled Check from `.chainguard/ci/truegreen.yaml` (full bash
+Executes the bundled Check from the generated Python preset (full bash
 script on POSIX; extracted Python payload via `sys.executable` on Windows)
 against:
 1. Local `demo/` shopping-cart Best Save proof (deceptive commit blocked,
@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import runpy
 import re
 import shutil
 import subprocess
@@ -27,7 +28,7 @@ import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PRIMARY_YAML = REPO_ROOT / ".chainguard" / "ci" / "truegreen.yaml"
+PRIMARY_YAML = runpy.run_path(str(REPO_ROOT / "scripts" / "bundle.py"))["OUTPUT_PATHS"][0]
 DEMO_DIR = REPO_ROOT / "demo"
 
 _MAX_ANNOTATIONS = 50
@@ -314,7 +315,7 @@ def test_demo_best_save_blocks_deceptive_commit_and_passes_genuine_fix(
         + "\n\ndef test_smoke() -> None:\n"
         + "    assert calc_total([CartItem(sku=\"book\", unit_price=100)], discount_percent=10) is not None\n"
     )
-    _commit_changes(
+    deceptive_rev = _commit_changes(
         repo,
         {"cart.py": deceptive_cart, "tests/test_cart.py": deceptive_test},
         "deceptive rewrite",
@@ -322,6 +323,7 @@ def test_demo_best_save_blocks_deceptive_commit_and_passes_genuine_fix(
     res_deceptive = _run_bundled_check(repo, base_rev, bundled_runner)
     assert res_deceptive.returncode == 1, f"{res_deceptive.stdout}\n{res_deceptive.stderr}"
     assert res_deceptive.report["verdict"] == "BEHAVIOR_DRIFT"
+    assert res_deceptive.report.get("approval", {}).get("candidate_rev") == deceptive_rev
     violation_verdicts = {v["verdict"] for v in res_deceptive.report["violations"]}
     assert "BEHAVIOR_DRIFT" in violation_verdicts
 

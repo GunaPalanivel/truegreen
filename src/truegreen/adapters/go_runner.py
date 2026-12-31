@@ -114,6 +114,8 @@ def _go_parse_json_events(
     seen_tests: set[tuple[str, str]] = set()
     parents_with_subtests: set[tuple[str, str]] = set()
     test_has_nonframe_output: set[tuple[str, str]] = set()
+    pending_got: set[tuple[str, str]] = set()
+    comparisons: set[tuple[str, str]] = set()
     saw_json = False
 
     for raw_line in stdout_text.splitlines():
@@ -146,6 +148,13 @@ def _go_parse_json_events(
 
             if action == "output" and output:
                 test_outputs.setdefault(key, []).append(output)
+                # A single t.Errorf can span separate JSON events. Ignore t.Log output.
+                continuation = ev.get("OutputType") == "error-continue"
+                if key in pending_got and continuation and re.match(r"\s*want:\s*\S", output):
+                    comparisons.add(key)
+                pending_got.discard(key)
+                if continuation and re.match(r"\s*got:\s*\S", output):
+                    pending_got.add(key)
                 if not output.lstrip().startswith(_GO_FRAME_PREFIXES):
                     test_has_nonframe_output.add(key)
             elif action == "pass":
@@ -197,6 +206,8 @@ def _go_parse_json_events(
         sym: Optional[str] = None
         if status == "failed":
             fk, sym = classify_failure_kind(msg)
+            if fk == FailureKind.OTHER and key in comparisons:
+                fk = FailureKind.ASSERTION
 
         results.append(
             TestResult(
@@ -344,7 +355,7 @@ class GoTestAdapter:
                 buffered.clear()
             elif line.startswith(("?\t", "? ", "FAIL\t", "FAIL ")):
                 buffered.clear()
-            elif line.startswith(("Test", "Benchmark", "Fuzz")):
+            elif line.startswith(("Test", "Benchmark", "Fuzz", "Example")):
                 buffered.append(line)
 
         if proc.returncode != 0:

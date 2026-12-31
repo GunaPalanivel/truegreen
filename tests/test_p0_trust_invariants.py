@@ -162,6 +162,46 @@ def test_base_equals_head_returns_skipped_exit_0(tmp_path: Path) -> None:
     assert report.exit_code == EXIT_PASS
 
 
+def test_matrix_pins_refs_before_diff_and_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from truegreen import matrix as matrix_module
+
+    repo, base_rev = _init_repo(
+        tmp_path,
+        {
+            "cart.py": "def total(x):\n    return x\n",
+            "tests/test_cart.py": "from cart import total\ndef test_total():\n    assert total(2) == 2\n",
+        },
+        name="pinned-refs",
+    )
+    head_rev = _commit_files(
+        repo, {"cart.py": "def total(x):\n    return max(0, x)\n"}
+    )
+    _git(repo, "branch", "baseline", base_rev)
+    _git(repo, "branch", "candidate", head_rev)
+    resolve_commit = matrix_module._mat_resolve_commit
+
+    def resolve_then_move(*args, **kwargs):
+        resolved = resolve_commit(*args, **kwargs)
+        if args[1] == "candidate":
+            _git(repo, "update-ref", "refs/heads/candidate", base_rev)
+        return resolved
+
+    monkeypatch.setattr(matrix_module, "_mat_resolve_commit", resolve_then_move)
+    env = _clean_env("baseline", {"CHECKMATE_HEAD_REF": "candidate"})
+    cfg = load_config(repo_root=repo, env=env)
+    report = run_matrix(cfg, base_env=env)
+
+    assert report.verdict == Verdict.PASS
+    assert report.exit_code == EXIT_PASS
+    assert report.base_rev == base_rev
+    assert report.head_rev == head_rev
+    assert cfg.base_rev == "baseline"
+    assert cfg.head_rev == "candidate"
+    assert _git(repo, "rev-parse", "candidate") == base_rev
+
+
 def test_readme_only_with_valid_refs_returns_skipped_exit_0(tmp_path: Path) -> None:
     repo, base_rev = _init_repo(
         tmp_path,

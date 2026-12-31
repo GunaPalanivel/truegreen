@@ -85,6 +85,9 @@ class CellSummary:
     failed: int = 0
     skipped: int = 0
     detail: str = ""
+    observed_test_ids: list[str] = field(default_factory=list)
+    excluded_test_ids: list[str] = field(default_factory=list)
+    selected_targets: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -105,3 +108,14 @@ class MatrixReport:
     new_api_ids: list[str] = field(default_factory=list)
     agent_directive: str = ""
     dynamic_skip_checked: bool = True
+    approval: Optional[SpecApproval] = None
+
+
+@dataclass(frozen=True)
+class SpecApproval:
+    status: str
+    candidate_rev: str
+    policy_rev: str
+    reason: str
+    reviewer: str = ""
+    review_url: str = ""

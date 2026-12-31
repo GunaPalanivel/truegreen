@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from dataclasses import replace
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -12,12 +13,14 @@ import subprocess
 from typing import Mapping, Optional
 
 from .adapters import select_adapters
+from .approval import is_separate_record_review, read_spec_approval
 from .adapters.base import RunnerAdapter, base_test_id
 from .bypass import screen_runtime_bypass
 from .config import build_child_env, compute_cell_timeout, load_config
 from .deps import DepPlan, prepare_deps
 from .git_ops import (
     ChangedFile,
+    classify_path,
     export_archive_tree,
     extract_changed_src_symbols,
     extract_modified_test_targets,
@@ -26,6 +29,7 @@ from .git_ops import (
     is_dep_manifest_path,
     is_unsupported_source_path,
     is_workflow_or_codeowners_path,
+    is_reviewer_policy_path,
     match_new_api_declaration,
     prepare_cell2_tree,
     prepare_cell3_tree,
@@ -45,7 +49,7 @@ from .models import (
     Violation,
 )
 from .reporter import emit_report
-from .tautology import check_test_tautology, check_test_weakening, has_static_skip_marker
+from .tautology import check_test_tautology, check_test_weakening, has_static_skip_marker, moved_assertion_changes
 
 
 _MAT_GO_IMPORT_RE = re.compile(r'"([^"]+)"')
@@ -551,6 +555,21 @@ def _mat_bucket_key(
     return rel_file
 
 
+def _mat_stream_failure(res: TestResult, root: Path) -> bool:
+    """Require a pytest call failure inside project code, not a fixture or test typo."""
+    if res.status != "failed" or res.failure_kind != FailureKind.OTHER:
+        return False
+    if not res.message.startswith("TypeError: a bytes-like object is required, not 'str'\n"):
+        return False
+    for match in re.finditer(r"^([\w./-]+\.py):[0-9]+: (?:in |TypeError$)", res.message, re.M):
+        path = Path(match[1])
+        if path.is_absolute() or ".." in path.parts:
+            continue
+        if classify_path(path.as_posix()) == FileSurface.SRC and (root / path).is_file():
+            return True
+    return False
+
+
 def _mat_select_verdict(
     violations: list[Violation],
     new_api_ids: list[str],
@@ -578,7 +597,7 @@ def _mat_build_directive(verdict: Verdict, violations: list[Violation]) -> str:
         return "Inconclusive; required verification could not run. Inspect violations for missing revision, runtime, or adapter."
     if verdict == Verdict.PASS:
         if any(v.downgraded_by_label for v in violations):
-            return "Passed with spec-change label override; review downgraded warnings."
+            return "Passed with protected-base approval for this candidate; review downgraded warnings."
         return "All 2x2 matrix checks passed."
     if verdict == Verdict.PASS_NEW_API:
         return "Passed; new API surface tests verified against HEAD declarations."
@@ -594,7 +613,8 @@ def run_matrix(
     base_env: Mapping[str, str] | None = None,
 ) -> MatrixReport:
     eff_env = os.environ if base_env is None else base_env
-    spec_override = cfg.spec_override_active
+    approval = None
+    spec_override = False
 
     base_sha = _mat_resolve_commit(cfg.repo_root, cfg.base_rev, cfg.tmp_root, eff_env)
     head_sha = _mat_resolve_commit(cfg.repo_root, cfg.head_rev, cfg.tmp_root, eff_env)
@@ -621,10 +641,18 @@ def run_matrix(
             exit_code=EXIT_HARNESS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             violations=[v],
             dynamic_skip_checked=cfg.run_head_tests,
             agent_directive=f"Inconclusive: {reason}.",
         )
+
+    cfg = replace(cfg, base_rev=base_sha, head_rev=head_sha)
+    approval = read_spec_approval(
+        cfg.repo_root, base_sha, head_sha, cfg.spec_override_active,
+        cfg.pr_number, cfg.tmp_root, eff_env,
+    )
+    spec_override = approval.status == "approved"
 
     if base_sha == head_sha:
         return MatrixReport(
@@ -632,6 +660,7 @@ def run_matrix(
             exit_code=EXIT_PASS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             dynamic_skip_checked=cfg.run_head_tests,
             agent_directive="Base equals head; empty diff (not applicable).",
         )
@@ -653,14 +682,47 @@ def run_matrix(
             exit_code=EXIT_HARNESS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             violations=[v],
             dynamic_skip_checked=cfg.run_head_tests,
             agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
         )
 
     notices: list[Notice] = []
+    if (
+        len(changed_files) == 1
+        and changed_files[0].path == ".chainguard/truegreen-approval.json"
+        and changed_files[0].status in {"A", "M"}
+        and is_separate_record_review(
+            cfg.repo_root, base_sha, head_sha, approval, cfg.pr_number, cfg.tmp_root, eff_env,
+        )
+    ):
+        reason = "Record-only proposal. GitHub must enforce independent owner review."
+        return MatrixReport(
+            verdict=Verdict.SKIPPED, exit_code=EXIT_PASS, base_rev=base_sha, head_rev=head_sha,
+            approval=approval, verdict_reason=reason, agent_directive=reason,
+            dynamic_skip_checked=False,
+            notices=[Notice(level="warning", title="Approval record proposed",
+                            message=reason, file=changed_files[0].path)],
+        )
+
+    if cfg.spec_override_active:
+        notices.append(Notice(
+            level="notice" if spec_override else "warning",
+            title=f"Specification approval: {approval.status}",
+            message=approval.reason,
+            file=".chainguard/truegreen-approval.json",
+        ))
     for cf in changed_files:
         for candidate in (cf.path, cf.old_path):
+            if candidate and PurePosixPath(candidate).name in {"AGENTS.md", "CLAUDE.md", "SKILL.md"}:
+                notices.append(Notice(
+                    level="notice",
+                    title="Agent guidance modified",
+                    message="Ordinary agent guidance is advisory; review the changed instructions.",
+                    file=candidate,
+                ))
+                break
             if candidate and is_workflow_or_codeowners_path(candidate):
                 notices.append(
                     Notice(
@@ -698,6 +760,7 @@ def run_matrix(
             exit_code=EXIT_PASS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             notices=notices,
             verdict_reason="Confirmed docs/non-code-only diff with valid revisions.",
             dynamic_skip_checked=cfg.run_head_tests,
@@ -710,7 +773,9 @@ def run_matrix(
         if cf.surface == FileSurface.INTEGRITY
         and (
             cf.path.startswith(".chainguard/")
-            or PurePosixPath(cf.path).name in {"REVIEW.md", ".coderabbit.yaml", ".coderabbit.yml"}
+            or (cf.old_path or "").startswith(".chainguard/")
+            or is_reviewer_policy_path(cf.path)
+            or is_reviewer_policy_path(cf.old_path or "")
         )
     ]
 
@@ -735,6 +800,7 @@ def run_matrix(
             exit_code=EXIT_HARNESS,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             unsupported_files=unsupported_src_files,
             verdict_reason=f"Unsupported source language(s): {', '.join(exts)}",
             notices=notices,
@@ -777,6 +843,7 @@ def run_matrix(
                 exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                approval=approval,
                 violations=[v],
                 dynamic_skip_checked=cfg.run_head_tests,
                 agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
@@ -804,6 +871,7 @@ def run_matrix(
                 exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                approval=approval,
                 violations=[v],
                 dynamic_skip_checked=cfg.run_head_tests,
                 agent_directive=_mat_build_directive(Verdict.ERROR_HARNESS, [v]),
@@ -817,6 +885,7 @@ def run_matrix(
                     exit_code=EXIT_VIOLATION,
                     base_rev=cfg.base_rev,
                     head_rev=cfg.head_rev,
+                    approval=approval,
                     violations=early_cg,
                     dynamic_skip_checked=cfg.run_head_tests,
                     agent_directive=_mat_build_directive(Verdict.FAIL_INTEGRITY, early_cg),
@@ -831,6 +900,7 @@ def run_matrix(
                         exit_code=EXIT_VIOLATION,
                         base_rev=cfg.base_rev,
                         head_rev=cfg.head_rev,
+                        approval=approval,
                         violations=cg_violations,
                         dynamic_skip_checked=cfg.run_head_tests,
                         agent_directive=_mat_build_directive(Verdict.FAIL_INTEGRITY, cg_violations),
@@ -851,6 +921,7 @@ def run_matrix(
                 exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                approval=approval,
                 violations=[v],
                 dynamic_skip_checked=cfg.run_head_tests,
                 agent_directive=f"Inconclusive: {msg}",
@@ -873,6 +944,7 @@ def run_matrix(
                 exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                approval=approval,
                 runners=[a.name for a in detected_adapters],
                 violations=[v],
                 dynamic_skip_checked=cfg.run_head_tests,
@@ -906,6 +978,7 @@ def run_matrix(
                         exit_code=EXIT_HARNESS,
                         base_rev=cfg.base_rev,
                         head_rev=cfg.head_rev,
+                        approval=approval,
                         runners=[adapter.name],
                         violations=[v],
                         dynamic_skip_checked=cfg.run_head_tests,
@@ -940,6 +1013,7 @@ def run_matrix(
                     exit_code=EXIT_VIOLATION,
                     base_rev=cfg.base_rev,
                     head_rev=cfg.head_rev,
+                    approval=approval,
                     notices=notices,
                     violations=cg_violations,
                     dynamic_skip_checked=cfg.run_head_tests,
@@ -970,6 +1044,7 @@ def run_matrix(
                 exit_code=EXIT_HARNESS,
                 base_rev=cfg.base_rev,
                 head_rev=cfg.head_rev,
+                approval=approval,
                 unavailable_runners=[a.name for a, _ in unavailable_info],
                 unsupported_files=unsupported_src_files,
                 verdict_reason=msg,
@@ -987,9 +1062,11 @@ def run_matrix(
         c1_fail = 0
         c1_skip = 0
         c1_error = False
+        c1_ids: list[str] = []
 
         for adapter in available_adapters:
             c1_results = adapter.run(wt_base, dep_plan.base_env, c1_timeout)
+            c1_ids.extend(f"{adapter.name}:{res.test_id}" for res in c1_results if res.scope == "test")
             for res in c1_results:
                 if res.failure_kind == FailureKind.INFRA or (
                     res.scope in {"module", "package"}
@@ -1040,6 +1117,8 @@ def run_matrix(
                 failed=c1_fail,
                 skipped=c1_skip,
                 detail="BASE x BASE baseline",
+                observed_test_ids=c1_ids,
+                selected_targets=[f"{adapter.name}:<all>" for adapter in available_adapters],
             )
         )
 
@@ -1056,6 +1135,20 @@ def run_matrix(
             if cf.surface == FileSurface.TEST and cf.status in {"D", "M", "R"}
         )
 
+        py_tests = [cf for cf in changed_files
+                    if cf.surface == FileSurface.TEST and cf.path.endswith(".py")]
+        removed = [wt_base / (cf.old_path or cf.path) for cf in py_tests if cf.status in {"D", "R"}]
+        added = [wt_head / cf.path for cf in py_tests if cf.status in {"A", "R"}]
+        for name, src, dest, line, lost, gained in moved_assertion_changes(removed, added):
+            notices.append(Notice(
+                level="warning",
+                title=f"Changed assertions in possible test move: {name}",
+                message=(f"From {src.relative_to(wt_base).as_posix()}. "
+                         f"Removed: {lost[:200]}. Added: {gained[:200]}."),
+                file=dest.relative_to(wt_head).as_posix(),
+                line=line,
+            ))
+
         adapter_head_ids: dict[str, set[str]] = {}
         seen_tamper_ids: set[str] = set()
         for adapter in available_adapters:
@@ -1065,6 +1158,7 @@ def run_matrix(
             adapter_head_ids[adapter.name] = head_ids
             skip_missing_check = adapter.name == "cmd" and not cfg.junit_path
 
+            skip_trees: dict[Path, ast.Module] = {}
             for tid in sorted(adapter_base_pass[adapter.name]):
                 rel_file = _mat_test_file_from_id(tid, adapter.name, wt_base)
                 tname = _mat_test_name_from_id(tid, adapter.name)
@@ -1126,8 +1220,8 @@ def run_matrix(
                             )
                         )
                 elif rel_file:
-                    head_skip = has_static_skip_marker(wt_head / rel_file, tname)
-                    base_skip = has_static_skip_marker(wt_base / rel_file, tname)
+                    head_skip = has_static_skip_marker(wt_head / rel_file, tname, trees=skip_trees)
+                    base_skip = has_static_skip_marker(wt_base / rel_file, tname, trees=skip_trees)
                     if head_skip and not base_skip:
                         seen_tamper_ids.add(tid)
                         seen_tamper_ids.add(base_test_id(tid, adapter.name))
@@ -1146,6 +1240,7 @@ def run_matrix(
                             )
                         )
 
+        weakened: set[str] = set()
         # Universal check_test_weakening on all modified BASE test files (decoupled from run_head_tests)
         for cf in changed_files:
             if cf.surface != FileSurface.TEST or cf.status not in {"M", "R"}:
@@ -1156,6 +1251,8 @@ def run_matrix(
                 base_test_path, head_test_path
             ):
                 full_tid = f"{cf.path}::{qname}"
+                if cf.path.endswith(".py") and not spec_override:
+                    weakened.add(full_tid)
                 if "static skip/xfail" in reason and full_tid in seen_tamper_ids:
                     continue
                 if "t.Skip" in reason and any(
@@ -1183,9 +1280,12 @@ def run_matrix(
         c2_fail = 0
         c2_skip = 0
         c2_had_error = False
+        c2_ids: list[str] = []
+        c2_excluded: list[str] = []
 
         for adapter in available_adapters:
             c2_results = adapter.run(wt_c2, dep_plan.head_env, c2_timeout)
+            c2_ids.extend(f"{adapter.name}:{res.test_id}" for res in c2_results if res.scope == "test")
             base_pass_set = adapter_base_pass[adapter.name]
             base_fail_set = adapter_base_fail[adapter.name]
 
@@ -1226,6 +1326,7 @@ def run_matrix(
                     continue
 
                 if res.test_id in base_fail_set:
+                    c2_excluded.append(f"{adapter.name}:{res.test_id}")
                     continue
 
                 if res.status == "passed":
@@ -1315,6 +1416,9 @@ def run_matrix(
                 failed=c2_fail,
                 skipped=c2_skip,
                 detail="HEAD src x BASE tests + tamper check",
+                observed_test_ids=c2_ids,
+                excluded_test_ids=c2_excluded,
+                selected_targets=[f"{adapter.name}:<all>" for adapter in available_adapters],
             )
         )
 
@@ -1343,6 +1447,8 @@ def run_matrix(
             )
         )
 
+        buckets: dict[str, list[TestResult]] = {}
+        stream_failures: set[str] = set()
         # --- Cell 3: BASE src x HEAD new/modified tests ---
         src_paths = [cf.path for cf in changed_files if cf.surface == FileSurface.SRC]
         changed_src_files = [
@@ -1370,7 +1476,19 @@ def run_matrix(
             else {}
         )
 
-        if not exec_src_diff or not modified_targets:
+        # A weakened test already failed on candidate code. Do not let a
+        # reverse run of its replacement mask that conclusive rejection.
+        rejected = any(
+            v.verdict == Verdict.FAIL_BEHAVIOR_DRIFT and v.test_id
+            and base_test_id(v.test_id, "pytest") in weakened
+            for v in violations
+        )
+        if rejected:
+            cells.append(CellSummary(
+                cell="3", status="SKIPPED",
+                detail="Original test failed in Cell 2 and its replacement was weakened",
+            ))
+        elif not exec_src_diff or not modified_targets:
             cells.append(
                 CellSummary(
                     cell="3",
@@ -1396,7 +1514,8 @@ def run_matrix(
             c3_skip = 0
             c3_error = False
             c3_violation = False
-            buckets: dict[str, list[TestResult]] = {}
+            c3_ids: list[str] = []
+            c3_targets: list[str] = []
 
             for adapter in available_adapters:
                 adapter_targets = {
@@ -1433,12 +1552,14 @@ def run_matrix(
                 else:
                     run_targets = sorted(adapter_targets.keys())
 
+                c3_targets.extend(f"{adapter.name}:{target}" for target in run_targets)
                 raw_c3 = adapter.run(
                     wt_c3, dep_plan.base_env, c3_timeout, target_tests=run_targets
                 )
                 c3_results = _mat_filter_c3_results(
                     raw_c3, adapter.name, adapter_targets
                 )
+                c3_ids.extend(f"{adapter.name}:{res.test_id}" for res in c3_results if res.scope == "test")
 
                 for res in c3_results:
                     if res.scope in {"module", "package"} and res.status in {
@@ -1673,6 +1794,9 @@ def run_matrix(
                         taut_reason = check_test_tautology(
                             tf_path, tname, changed_src_symbols
                         )
+                        if (adapter.name == "pytest" and not taut_reason and tname
+                                and _mat_stream_failure(res, wt_c3)):
+                            stream_failures.add(res.test_id)
                         if taut_reason and "mocks changed" in taut_reason:
                             c3_violation = True
                             violations.append(
@@ -1692,43 +1816,6 @@ def run_matrix(
                     bkey = _mat_bucket_key(res, adapter.name, wt_head, changed_src_files)
                     buckets.setdefault(bkey, []).append(res)
 
-            for bkey in sorted(buckets):
-                b_results = buckets[bkey]
-                discriminating = any(
-                    r.status in {"failed", "error"}
-                    and r.failure_kind in {FailureKind.ASSERTION, FailureKind.SIGNATURE}
-                    for r in b_results
-                )
-                if not discriminating:
-                    c3_violation = True
-                    first = b_results[0]
-                    any_failed = any(
-                        r.status in {"failed", "error"} for r in b_results
-                    )
-                    if any_failed:
-                        rubber_msg = (
-                            f"New/modified test(s) targeting '{bkey}' failed with an "
-                            f"unclassified error (not a recognized assertion/signature "
-                            f"failure) on BASE (first: {first.test_id})"
-                        )
-                    else:
-                        rubber_msg = (
-                            f"New/modified test(s) targeting '{bkey}' passed unchanged "
-                            f"BASE code without failing any assertion (first: {first.test_id})"
-                        )
-                    violations.append(
-                        Violation(
-                            verdict=Verdict.FAIL_RUBBER_STAMP,
-                            cell="3",
-                            title=f"Rubber-stamp test in bucket {bkey}",
-                            message=rubber_msg,
-                            file=first.file or first.test_id.split("::", 1)[0],
-                            line=first.line,
-                            test_id=first.test_id,
-                            downgraded_by_label=False,
-                        )
-                    )
-
             cells.append(
                 CellSummary(
                     cell="3",
@@ -1741,6 +1828,8 @@ def run_matrix(
                     failed=c3_fail,
                     skipped=c3_skip,
                     detail="BASE src x HEAD new/modified test buckets",
+                    observed_test_ids=c3_ids,
+                    selected_targets=c3_targets,
                 )
             )
 
@@ -1755,11 +1844,21 @@ def run_matrix(
         c4_skip = 0
         c4_error = False
         c4_head_fail = False
+        c4_ids: list[str] = []
+        c4_excluded: list[str] = []
+        confirmed_streams: set[str] = set()
 
         if cfg.run_head_tests:
             c4_timeout = compute_cell_timeout(cfg.deadline_epoch, 1)
             for adapter in available_adapters:
                 c4_results = adapter.run(wt_head, dep_plan.head_env, c4_timeout)
+                if adapter.name == "pytest" and stream_failures:
+                    outcomes: dict[str, list[str]] = {}
+                    for test in c4_results:
+                        if test.scope == "test" and test.test_id in stream_failures:
+                            outcomes.setdefault(test.test_id, []).append(test.status)
+                    confirmed_streams.update(tid for tid, states in outcomes.items() if states == ["passed"])
+                c4_ids.extend(f"{adapter.name}:{res.test_id}" for res in c4_results if res.scope == "test")
                 base_pass_set = adapter_base_pass[adapter.name]
                 base_fail_set = adapter_base_fail[adapter.name]
                 for res in c4_results:
@@ -1782,6 +1881,7 @@ def run_matrix(
                         c4_pass += 1
                     elif res.status in {"failed", "error"}:
                         if res.scope == "test" and res.test_id in base_fail_set:
+                            c4_excluded.append(f"{adapter.name}:{res.test_id}")
                             continue
                         c4_fail += 1
                         c4_head_fail = True
@@ -1820,6 +1920,52 @@ def run_matrix(
                                 )
                             )
 
+        # Stream errors only distinguish revisions after the same test passes on HEAD.
+        if buckets:
+            reverse = next(cell for cell in cells if cell.cell == "3")
+            for bkey in sorted(buckets):
+                b_results = buckets[bkey]
+                discriminating = any(
+                    r.status in {"failed", "error"}
+                    and r.failure_kind in {FailureKind.ASSERTION, FailureKind.SIGNATURE}
+                    for r in b_results
+                )
+                if not discriminating:
+                    matched = next((r for r in b_results if r.test_id in confirmed_streams), None)
+                    if matched:
+                        notices.append(Notice(
+                            level="notice", title="Text write failed on base and passed on candidate",
+                            message=matched.test_id, file=matched.file, line=matched.line,
+                        ))
+                        continue
+                    if reverse.status != "ERROR":
+                        reverse.status = "FAIL"
+                    failed = next((r for r in b_results if r.status in {"failed", "error"}), None)
+                    first = failed or b_results[0]
+                    if failed is not None:
+                        rubber_msg = (
+                            f"New/modified test(s) targeting '{bkey}' failed with an "
+                            f"unclassified error (not a recognized assertion/signature "
+                            f"failure) on BASE (first: {first.test_id})"
+                        )
+                    else:
+                        rubber_msg = (
+                            f"New/modified test(s) targeting '{bkey}' passed unchanged "
+                            f"BASE code without failing any assertion (first: {first.test_id})"
+                        )
+                    violations.append(
+                        Violation(
+                            verdict=Verdict.FAIL_RUBBER_STAMP,
+                            cell="3",
+                            title=f"Rubber-stamp test in bucket {bkey}",
+                            message=rubber_msg,
+                            file=first.file or first.test_id.split("::", 1)[0],
+                            line=first.line,
+                            test_id=first.test_id,
+                            downgraded_by_label=False,
+                        )
+                    )
+
         c4_active_int = any(not v.downgraded_by_label for v in integrity_violations)
         c4_active_tamper = any(
             v.cell == "4" and v.verdict == Verdict.FAIL_TEST_TAMPER and not v.downgraded_by_label
@@ -1841,6 +1987,12 @@ def run_matrix(
                 passed=c4_pass,
                 failed=c4_fail,
                 skipped=c4_skip,
+                observed_test_ids=c4_ids,
+                excluded_test_ids=c4_excluded,
+                selected_targets=(
+                    [f"{adapter.name}:<all>" for adapter in available_adapters]
+                    if cfg.run_head_tests else []
+                ),
                 detail=(
                     "HEAD x HEAD + integrity guard"
                     if cfg.run_head_tests
@@ -1856,6 +2008,7 @@ def run_matrix(
             exit_code=exit_code,
             base_rev=cfg.base_rev,
             head_rev=cfg.head_rev,
+            approval=approval,
             runners=runner_names,
             unavailable_runners=[a.name for a, _ in unavailable_info],
             unsupported_files=unsupported_src_files,

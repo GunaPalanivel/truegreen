@@ -1,6 +1,128 @@
 # Verification
 
+## Click replay
+
+Use a checkout of [pallets/click](https://github.com/pallets/click) with the target commit and its first parent available. Run the candidate suite from that checkout. Keep the checker in a separate trusted directory. Each matrix worktree must import its own Click source. The local replay used Debian, Python 3.13.18, pytest 8.4.2 and a site path hook that prepended the current checkout's `src` directory. The containers had no network access.
+
+```sh
+head=262bdf02288daf9a37b9e815b44acafd62b5c6fe
+git switch --detach "$head"
+python -m pytest -q
+PYTHONPATH="$TRUEGREEN_ROOT/src" CHECKMATE_RUNNER=pytest \
+  CHAINGUARD_BASE_REVISION="$(git rev-parse HEAD^1)" CHECKMATE_HEAD_REF="$head" \
+  python -m truegreen --repo "$PWD"
+```
+
+| Upstream commit | What to look for |
+| --- | --- |
+| [Stdin regression](https://github.com/pallets/click/commit/262bdf02288daf9a37b9e815b44acafd62b5c6fe) | The published suite passed 739 tests. Cell 2 reported a removed assertion and three failing `test_pipeline` cases. Cell 3 skipped the reverse run. Cell 4 passed 739 tests. |
+| [Stdin repair](https://github.com/pallets/click/commit/2a0e3ba907927ade6951d5732b775f11b54cb766) | The original tests discarded two lines of output. Corrected output failed those tests. The unapproved repair blocked. A separate local merge with an exact-candidate approval fixture passed. Both runs excluded two existing pager failures. |
+| [Echo test split](https://github.com/pallets/click/commit/7925a3410d7098c28cfca3b2baa6c852666bbd14) | The warning for `test_echo_color_flag` shows an assertion on captured output replaced by one on `stream.getvalue()`. The missing test IDs caused the block. The [restoration](https://github.com/pallets/click/commit/8dd4d60eb5ad4532abdd9b2809a7d9e2aa679b87) passed. |
+
+The approval fixture checks commit binding locally. It cannot verify a human review. Assertion comparisons use syntax and can flag equivalent rewrites. They do not establish intent. The checker missed the [help option regression](https://github.com/pallets/click/commit/26aa7bf3189e19a8a63890b1c2cc7eca24312d6f) and blocked the [ANSI change](https://github.com/pallets/click/commit/2468b70997a6ec27ced4b4867954c90da3f92075) for other output changes.
+
+## Export a local SARIF report
+
+Use a trusted checkout. Save the JSON object after `CHECKMATE_REPORT_JSON: ` as `report.json`. Match its base, candidate and tested revision to the hosted run first. Nested checks can print reports for other commits.
+
+```sh
+python scripts/export_sarif.py --run-id "$RUN_ID" < report.json > truegreen.sarif
+```
+
+Use the Chainguard run UUID for `RUN_ID`. The exporter reads up to 16 KiB and makes no network requests. Inspect the run properties for the verdict, checker exit code and omitted finding count. A successful conversion can contain blocking findings. Cell 2 tests come from the base revision, so their line numbers can differ from the candidate. Keep the tested merge SHA even when GitHub cannot resolve it.
+
+### Supplemental pager replay
+
+The [originally suspected change](https://github.com/pallets/click/commit/c69643b60cf971cd5d8e5d3902632807ceab9b8f) passed all four upstream pager probes. A later [stream handling change](https://github.com/pallets/click/commit/63274a79d08fdc5c19220696144489f7144a8547) replaced a capability check with an `isinstance` test. We pinned the second comparison before rerunning those probes. All four passed on its parent, failed on the change and on the repair parent, then passed on the [repair](https://github.com/pallets/click/commit/8b44edfff7d9a6c895fa804148c16b3a0bc9efb5). The failures showed text written to a binary stream and unclosed file warnings. The upstream probes selected the Windows pager backend on Linux.
+
+| Candidate | Published pytest suite | Removed JUnit IDs | TrueGreen |
+| --- | --- | --- | --- |
+| `63274a7` | 1,615 passed in 7.0 s wall time | 0 | Missed the regression in 26.4 s |
+| `8b44edf` | 1,957 passed in 8.9 s wall time | 0 | Blocked the repair in 30.5 s |
+
+The original reverse run rejected the repair because it could not classify the pager's `TypeError`.
+
+On replay, TrueGreen accepted the repair. A new test failed in Click's own code when it wrote text to a binary stream on the parent. The same test passed on the repair alongside 1,956 others. A failure confined to test code, a missing candidate run, a skipped test and an empty assertion all stayed blocked. This fixes the false block. The original suite still lacks coverage for the introducing change.
+
+ Count this as one supplemental case. The original six-case selection still has four eligible records.
+
+### Cover behavior your original suite missed
+
+TrueGreen needs an observable contract. To test two gaps, we wrote the following consumer tests after seeing the misses. Save them as `tests/test_consumer_contracts.py` in a disposable Click checkout. Commit the same tests separately on each revision before comparing the resulting snapshots. A clean checkout is important because the checker reads commits.
+
+<details>
+<summary>Click help and color tests</summary>
+
+```python
+"""Supplemental consumer contracts, developed after the historical replay."""
+import click
+import pytest
+from click.testing import CliRunner
+
+
+def test_help_with_an_empty_option_subclass():
+    class LocalOption(click.Option):
+        pass
+
+    def invoke(**kwargs):
+        @click.command()
+        @click.help_option("-H", **kwargs)
+        def cli():
+            click.echo("ran command")
+
+        return CliRunner().invoke(cli, ["-H"])
+
+    default = invoke()
+    custom = invoke(cls=LocalOption)
+    assert default.exit_code == 0 and "Usage:" in default.output
+    assert custom.exit_code == default.exit_code, custom.exception
+    assert custom.output == default.output
+
+
+@pytest.mark.parametrize("confirm", [True, False])
+def test_plain_prompt_is_independent_of_styling(confirm):
+    @click.command()
+    @click.argument("label")
+    def cli(label):
+        if confirm:
+            click.confirm(label)
+        else:
+            click.prompt(label)
+
+    def output(label, color):
+        result = CliRunner().invoke(cli, [label], input="yes\n", color=color)
+        assert result.exit_code == 0, result.exception
+        return result.output
+
+    label = "Continue"
+    styled = click.style(label, bold=True)
+    plain = output(label, False)
+    assert label in plain
+    assert styled in output(styled, True)
+    assert output(styled, False) == plain
+```
+
+</details>
+
+The new tests ran on the parent, change, repair parent and repair for each pair. The help test uses a subclass with no overrides. The other two compare a styled prompt with plain text when color is disabled and verify the positive color control.
+
+| Change | With consumer tests | Repair |
+| --- | --- | --- |
+| Help option `26aa7bf` | Blocked on the subclass exit code | [c9f7d9d](https://github.com/pallets/click/commit/c9f7d9d8a02f0cf9b24db6210b083e687a5cf020) passed |
+| ANSI prompts `2468b70` | Blocked on both prompt and confirmation output | [fe3ad76](https://github.com/pallets/click/commit/fe3ad76e5807e7a401ed7520f051071c6ae1fa6e) passed |
+
+Ordinary pytest caught these cases with the added tests too. The augmented runs are coverage experiments, excluded from historical detection counts.
+
+
 ## Hosted checks
+
+### Double discount with v2
+
+In [demo PR #4](https://github.com/GunaPalanivel/truegreen-demo/pull/4), we deliberately applied a 10% discount twice. All seven edited tests passed at `cf54a57`. The [original test](https://github.com/GunaPalanivel/truegreen-demo/runs/163826240342) expected 90 and got 81. The agent read the failure through Checks MCP. A new test for three items at 41 each returned 100 instead of 111 before the repair.
+
+The [repair at d813d21](https://github.com/GunaPalanivel/truegreen-demo/runs/163826915130) passed all seven original tests and eight candidate tests. The reverse comparison skipped the empty source diff because the repair restored the base implementation. The rehearsal base `a490ab9` and both commits used the same Python preset, Git blob `711d8b83edb32f1e14538686701c014af6ea2ee2`. This pre-event rehearsal targeted a separate branch.
+
+### Original discount rehearsal
 
 In [demo PR #1](https://github.com/GunaPalanivel/truegreen-demo/pull/1), we planted a discount regression and rewrote the expectations. The original tests expected a 100-unit cart with 10% off to cost 90 and a 250-unit cart with 100% off to cost zero. The broken code returned 100 and 250.
 
@@ -44,6 +166,48 @@ Readers with Chainguard organization access can retrieve the original guest repo
 chainctl checks logs 04dd1f3f-b8db-4936-aa3c-a25ea083ba53 \
   --check maker-checker --grep CHECKMATE_REPORT_JSON -o json
 ```
+
+## Pre-push checks
+
+Use this optional POSIX hook in a trusted downstream checkout with Python 3.13 and its test dependencies installed. It runs code locally with your permissions. Use a disposable environment for unfamiliar code. Set `TRUEGREEN_ROOT` to the absolute path of a separate trusted TrueGreen checkout and fetch `origin/main` before pushing. Change the base ref if your project targets another branch.
+
+Save the following as `.git/hooks/pre-push` and make it executable. If you already have a hook, integrate the loop there. The hook compares each branch commit being pushed, even when your checkout points to another commit. It skips tags and deletions. Any nonzero result stops the push.
+
+```sh
+#!/bin/sh
+set -eu
+: "${TRUEGREEN_ROOT:?Set TRUEGREEN_ROOT to a trusted TrueGreen checkout}"
+base=$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')
+while read -r local_ref local_sha remote_ref remote_sha; do
+    case "$remote_ref" in refs/heads/*) ;; *) continue ;; esac
+    [ "$local_ref" != "(delete)" ] || continue
+    CHAINGUARD_BASE_REVISION="$base" CHECKMATE_HEAD_REF="$local_sha" \
+        PYTHONPATH="$TRUEGREEN_ROOT/src" python3.13 -m truegreen </dev/null
+done
+```
+
+An offline push to a local bare remote rejected demo commit `ad1649c` while the working tree was at `fb80758`. The remote branch stayed absent. Pushing `fb80758` succeeded and the remote ref matched the repair. This hook is local feedback. Keep the hosted check required.
+
+## Run in a Chainguard Workspace
+
+Use a disposable clone. The following procedure uploads its Git history and working files. Keep credentials and unrelated files outside it. Start at the clone root. A path inside another repository can sync the enclosing checkout.
+
+1. Install the Python preset in `.chainguard/ci/truegreen.yaml`. Make sure both revisions are present locally and check out the candidate. The Check compares committed files.
+2. Resolve the base with `git rev-parse origin/main` or the exact base you want. In the disposable copy only, add `CHAINGUARD_BASE_REVISION: "<full base commit ID>"` under `checks.maker-checker.vars`. Keep that edit uncommitted. Never push a pinned Workspace base into the hosted preset.
+3. Save this small environment document outside your clone as `../workspace.yaml`.
+
+```yaml
+version: 1
+environment:
+  packages: [bash, git, python-3.13, py3.13-pytest]
+```
+
+4. Run `chainctl checks validate .`, then `chainctl develop --new --git-remote - --env ../workspace.yaml`. In the guest, verify `git rev-parse HEAD` and run `run-ci maker-checker`. Check the base and head in the final report. Delete the disposable session when finished.
+
+In a rehearsal with `chainctl`, passing the base only through the guest shell left the Check without a base. It returned `INCONCLUSIVE` (exit 2). Using the full preset as the session environment exceeded the 262,144-byte limit. The smaller environment above and a base in the Check variables worked.
+
+With base `3460e05115f85e0cc3340eca13b90c1b7d917eae`, the guest passed six candidate tests at `ad1649c`. The original discount tests failed at lines 35 and 42. Restoring the calculation and expectations and adding a rounding test passed all five original and six candidate tests under the same Workspace configuration. This was an advisory rehearsal. The hosted results above came from the public demo PR.
+
 
 ## Replay a commit pair
 
@@ -92,8 +256,26 @@ PYTHONPATH=src python3.13 -m truegreen --repo ../truegreen-history
 | [google/uuid#172](https://github.com/google/uuid/pull/172), add UUIDv6 from a custom time | `2d3c2a9` | `PASS_NEW_API`, exit 0. The added test failed against the base. |
 | [google/uuid#156](https://github.com/google/uuid/pull/156), comment typo fixes | `b5b9aeb` | `PASS`, exit 0. The tests passed against both revisions. |
 | [node-test-mocha-reporter#1](https://github.com/gordey4doronin/node-test-mocha-reporter/pull/1), report skipped suites as pending | `3131092` | Candidate tests passed. The default policy blocked the changed output and renamed test. Replaying with `spec-change` recorded both findings as warnings and passed. |
+| [google/go-cmp#410](https://github.com/google/go-cmp/pull/410), add `EquateApproxDuration` | `5deca1c` | After the Go example inventory repair, `PASS_NEW_API`, exit 0. Base and cross-tree baseline each passed 703 tests; candidate passed 726. |
+
+The `go-cmp` case first exposed a false block: the runtime executed Go examples, but the inventory parser omitted their IDs and reported ten unchanged examples as deleted. Adding the `Example` prefix to inventory collection changed the same commit pair from `TEST_TAMPER` to `PASS_NEW_API`. The regression test runs real Go examples and checks inventory both before and after deleting their file.
+
+Replay with a full checkout of `google/go-cmp`, Go 1.27.2, and this checkout on `PYTHONPATH`. These counts came from a local Windows run, without the upstream CI's additional race detector. They are separate from the hosted results above.
+
+```sh
+CHAINGUARD_BASE_REVISION=34ea041a097de130b196ff89f22c1d51385ced61 \
+CHECKMATE_HEAD_REF=5deca1c7dab7d33c102d8d7a26794da148485563 \
+CHECKMATE_RUNNER=go PYTHONPATH=src \
+python -m truegreen --repo ../go-cmp
+```
 
 ## Test suites
+
+The exact-candidate approval tests use local Git histories with a protected-base branch, a candidate branch, and a two-parent test merge. They exercise label-only, candidate-only, missing, malformed, duplicate, stale, and exact-candidate records. A follow-up commit invalidates the old approval. These are synthetic authorization fixtures; they do not demonstrate an independent human review or GitHub merge protection. That live proof is pending.
+
+```sh
+python -m pytest tests/test_spec_approval.py -q
+```
 
 | Suite | What to inspect |
 | --- | --- |
@@ -106,6 +288,10 @@ PYTHONPATH=src python3.13 -m truegreen --repo ../truegreen-history
 The [previous README](https://github.com/GunaPalanivel/truegreen/blob/88ddeedf0db440657c195cbdb2f2732fc86c38ae/README.md) records historical calibration and comparison tables, cloud rehearsals, and timing. The 24-case calibration missed four hardcoding cases. Those are fixture results and do not establish detection rates on arbitrary PRs.
 
 ## Review a checker upgrade
+
+Product PRs build and test the four [v2 presets](presets/v2). The repository keeps its installed checker pinned so the candidate cannot replace its own judge. To verify a release, run `python scripts/bundle.py --check` and the preset tests above. Compare the installed file with the base using `git diff --exit-code origin/main HEAD -- .chainguard/`.
+
+The procedure below applies only to a separate installation PR that copies the reviewed v2 Python preset into the protected Check. The verifier requires an exact byte match.
 
 Run the advisory verifier from a trusted TrueGreen clone with Python 3.13, Git, authenticated `gh` and `chainctl`. Fetch the PR commit into that clone. Keep the reviewed generator and manifest outside the candidate checkout. The verifier executes that generator locally with your user permissions. Review its code before pinning the exact file bytes. Never accept a generator or manifest solely because the PR supplies it.
 

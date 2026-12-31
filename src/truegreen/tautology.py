@@ -224,9 +224,50 @@ def _taut_collect_brace_tests(
     return blocks
 
 
+def moved_assertion_changes(
+    removed: list[Path], added: list[Path],
+) -> list[tuple[str, Path, Path, int, str, str]]:
+    """Compare unique test names across file splits without granting identity."""
+    def index(paths: list[Path]):
+        tests = {}
+        for path in paths:
+            try:
+                tree = ast.parse(path.read_bytes())
+            except (OSError, SyntaxError, ValueError):
+                continue
+            for cls, fn in _taut_collect_py_tests(tree):
+                key = f"{cls.name}::{fn.name}" if cls else fn.name
+                tests[key] = None if key in tests else (path, fn)
+        return tests
+
+    if not removed or not added:
+        return []
+    old, new = index(removed), index(added)
+    changes = []
+    for key in sorted(old.keys() & new.keys()):
+        before, after = old[key], new[key]
+        if not before or not after:
+            continue
+        src, original = before
+        dest, replacement = after
+        if src == dest:
+            continue
+        def assertions(fn):
+            return Counter(ast.unparse(n.test) for n in ast.walk(fn) if isinstance(n, ast.Assert))
+
+        left, right = assertions(original), assertions(replacement)
+        if left - right:
+            lost = next(iter(left - right))
+            gained = next(iter(right - left), "(none)")
+            changes.append((key, src, dest, replacement.lineno, lost, gained))
+    return changes
+
+
 def has_static_skip_marker(
     file_path: Path,
     test_name: Optional[str] = None,
+    *,
+    trees: Optional[dict[Path, ast.Module]] = None,
 ) -> Optional[str]:
     if not file_path.is_file():
         return None
@@ -238,7 +279,11 @@ def has_static_skip_marker(
     name = file_path.name
     if name.endswith(".py"):
         try:
-            tree = ast.parse(source)
+            tree = trees.get(file_path) if trees is not None else None
+            if tree is None:
+                tree = ast.parse(source)
+                if trees is not None and len(trees) < 64:
+                    trees[file_path] = tree
         except SyntaxError:
             return None
 
