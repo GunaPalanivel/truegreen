@@ -2,7 +2,7 @@
 
 truegreen is a Chainguard Check that runs pull request code against the base revision's tests. It catches some regressions that ordinary CI misses when the same PR also changes the tests. It runs Python, Go, and JavaScript or TypeScript test suites without an LLM or API key.
 
-In the [hosted demo](https://github.com/GunaPalanivel/truegreen-demo/pull/2), a cart change stopped applying discounts and changed the expected values. Chainguard [blocked the change](https://github.com/GunaPalanivel/truegreen-demo/runs/162413222021) and [passed the corrected commit](https://github.com/GunaPalanivel/truegreen-demo/runs/162415147061). See [Verification](VERIFICATION.md) for the commit pairs, replay, and limits.
+In the [discount demo](https://github.com/GunaPalanivel/truegreen-demo/pull/1), we deliberately broke a 10% discount and changed the tests to expect the full price. All six tests passed locally. [TrueGreen caught two failures](https://github.com/GunaPalanivel/truegreen-demo/runs/161763557455) against the original tests. The [repair passed](https://github.com/GunaPalanivel/truegreen-demo/runs/161764222234) with the same Check. [Replay both commits](VERIFICATION.md#hosted-checks).
 
 ## Install
 

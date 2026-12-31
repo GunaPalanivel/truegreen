@@ -33,13 +33,35 @@ Use the Chainguard run UUID for `RUN_ID`. The exporter reads up to 16 KiB and ma
 
 ## Hosted checks
 
-The [first hosted demo](https://github.com/GunaPalanivel/truegreen-demo/pull/1) shows the [discount regression blocked](https://github.com/GunaPalanivel/truegreen-demo/runs/161763557455) and the [corrected commit passed](https://github.com/GunaPalanivel/truegreen-demo/runs/161764222234). The Check bundle was split into six load steps so the guest could start it within the command argument size limit.
+In [demo PR #1](https://github.com/GunaPalanivel/truegreen-demo/pull/1), we planted a discount regression and rewrote the expectations. The original tests expected a 100-unit cart with 10% off to cost 90 and a 250-unit cart with 100% off to cost zero. The broken code returned 100 and 250.
+
+| Commit | Candidate pytest replay | Hosted Check |
+| --- | --- | --- |
+| [ad1649c](https://github.com/GunaPalanivel/truegreen-demo/commit/ad1649c2b2e84fe12373c421ebba41f4e9115617) | 6 passed | [Blocked at tests/test_cart.py lines 35 and 42](https://github.com/GunaPalanivel/truegreen-demo/runs/161763557455) |
+| [fb80758](https://github.com/GunaPalanivel/truegreen-demo/commit/fb807583d64986c03d008cca49021845fc4a6c37) | 6 passed | [Passed after restoring the calculation and expectations](https://github.com/GunaPalanivel/truegreen-demo/runs/161764222234) |
+
+Run this in a fresh directory with Git, Python 3.13 and pytest. The local replay used Wolfi with networking disabled after checkout. Each revision printed the same Check blob, `557a8e0ab706935233448eeb1737019b74365a88`.
+
+```sh
+git clone https://github.com/GunaPalanivel/truegreen-demo.git cart-proof
+cd cart-proof
+for rev in 3460e05 ad1649c fb80758; do
+  git switch --detach "$rev"
+  git rev-parse HEAD:.chainguard/ci/truegreen.yaml
+  python -m pytest -q
+  python -c 'from cart import apply_discount as price; print(price(100, 10), price(250, 100))'
+done
+```
+
+The base and repair print `90 0`. The regression prints `100 250`. This was a pre-event rehearsal.
+
+### Other hosted checks
 
 The hosted rows below ran on [truegreen-demo#2](https://github.com/GunaPalanivel/truegreen-demo/pull/2) against base `14c51f6e6ccd73c0f581fe32914edcab1b7ad8bf`. The check file stayed the same across the three candidate commits.
 
 | Candidate | What the PR changed | Chainguard result |
 | --- | --- | --- |
-| `9ddaf15` | Stopped applying discounts and changed the expectations to match | [Exit 1, behavior drift in two base tests](https://github.com/GunaPalanivel/truegreen-demo/runs/162413222021) |
+| `9ddaf15` | Changed only some expectations. Local pytest also failed the full discount test. | [Exit 1, behavior drift in two base tests](https://github.com/GunaPalanivel/truegreen-demo/runs/162413222021) |
 | `8fc5575` | Added a Java file without configuring a Java test command | [Exit 2, inconclusive](https://github.com/GunaPalanivel/truegreen-demo/runs/162414319955) |
 | `7897a9a` | Removed the unsupported file and added a discount boundary test | [Exit 0, pass](https://github.com/GunaPalanivel/truegreen-demo/runs/162415147061) |
 
@@ -137,8 +159,13 @@ The [previous README](https://github.com/GunaPalanivel/truegreen/blob/88ddeedf0d
 Run the advisory verifier from a trusted TrueGreen clone with Python 3.13, Git, authenticated `gh` and `chainctl`. Fetch the PR commit into that clone. Keep the reviewed generator and manifest outside the candidate checkout. The verifier executes that generator locally with your user permissions. Review its code before pinning the exact file bytes. Never accept a generator or manifest solely because the PR supplies it.
 
 ```sh
-python -I scripts/verify_upgrade.py /trusted/upgrade.json /trusted/bundle.py
+python -I scripts/verify_upgrade.py /trusted/upgrade.json /trusted/bundle.py \
+  --reviewer-id "$TRUSTED_REVIEWER_ID"
 ```
+
+Choose the reviewer independently of the PR and manifest. Confirm their GitHub account with them and obtain its numeric ID with `gh api users/LOGIN --jq .id`. The reviewer must submit an approving review on the exact candidate. The verifier checks the latest decision by that account across all review pages. It rejects a different commit, a dismissal, a request for changes, a bot account or the PR author. Comments and pending reviews do not count as decisions.
+
+For diagnosis before review, use `--evidence-only` in place of `--reviewer-id`. This mode does not check approval. Running without a mode fails.
 
 Prepare the JSON manifest independently. Record the reason for each intentional change in the review.
 
@@ -151,4 +178,4 @@ Prepare the JSON manifest independently. Record the reason for each intentional 
 | `generator_sha256` | SHA-256 of the reviewed generator, matching the committed Git blob |
 | `changed_tests` | Array of exact baseline test IDs expected to report behavior drift, or an empty array |
 
-This check covers one protected Check edit plus the listed behavior changes. It compares the GitHub and Chainguard revisions, checks the job exit and report, rebuilds all four layouts from Git blobs and validates each with `chainctl`. A mismatch stops the review. Exit zero means the evidence matches the manifest. The required presubmit still failed. Review the source changes and the original logs separately. This command cannot approve a migration, override a finding or merge a PR.
+This check covers one protected Check edit plus the listed behavior changes. It compares the GitHub and Chainguard revisions, checks the job exit and report, rebuilds all four layouts from Git blobs and validates each with `chainctl`. A mismatch stops the review. Both modes require the evidence to match. Review mode also prints the matching GitHub review link. The result is a snapshot. Repeat the check after any change to the PR, its base or its reviews. This tool does not establish reviewer permissions, enforce branch rules or change the failed presubmit. Review the source changes and the original logs separately. This command cannot approve a migration, override a finding or merge a PR.
