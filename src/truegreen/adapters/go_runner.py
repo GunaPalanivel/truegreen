@@ -153,6 +153,11 @@ def _go_parse_json_events(
                         r"\s*[^\n]+\.go:\d+: Expected (0|[1-9]\d*) for .+, got (0|[1-9]\d*)\s*",
                         output,
                     )
+                    if not pair:
+                        pair = re.fullmatch(
+                            r"\s*[^\n]+\.go:\d+: Expected '([^'\n]*)' but got '([^'\n]*)'\s*",
+                            output,
+                        )
                     if pair and pair[1] != pair[2]:
                         comparisons.add(key)
                 # A single t.Errorf can span separate JSON events. Ignore t.Log output.

@@ -1117,7 +1117,7 @@ def test_go_multiline_comparison_requires_error_events(tmp_path: Path) -> None:
     assert classify(["error", "error-continue", "log-continue"]) == FailureKind.OTHER
 
 
-def test_go_numeric_comparison_requires_error_event(tmp_path: Path) -> None:
+def test_go_comparison_requires_error_event(tmp_path: Path) -> None:
     from truegreen.adapters.go_runner import _go_parse_json_events
 
     def classify(kind, message):
@@ -1129,6 +1129,12 @@ def test_go_numeric_comparison_requires_error_event(tmp_path: Path) -> None:
         results, _ = _go_parse_json_events(raw, tmp_path, test["Package"])
         return results[0].failure_kind
 
+    quoted = "Expected 'About an hour' but got '46 minutes'"
+    assert classify("error", quoted) == FailureKind.ASSERTION
+    assert classify("log", quoted) == FailureKind.OTHER
+    assert classify(None, quoted) == FailureKind.OTHER
+    assert classify("error", "Expected 'x' but got 'x'") == FailureKind.OTHER
+    assert classify("error", "Expected 'x' but got timeout") == FailureKind.OTHER
     comparison = "Expected 42000000 for 42MiB, got 44040192"
     assert classify("error", comparison) == FailureKind.ASSERTION
     assert classify(None, comparison) == FailureKind.OTHER

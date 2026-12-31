@@ -6477,6 +6477,11 @@ checks:
                                   r"\s*[^\n]+\.go:\d+: Expected (0|[1-9]\d*) for .+, got (0|[1-9]\d*)\s*",
                                   output,
                               )
+                              if not pair:
+                                  pair = re.fullmatch(
+                                      r"\s*[^\n]+\.go:\d+: Expected '([^'\n]*)' but got '([^'\n]*)'\s*",
+                                      output,
+                                  )
                               if pair and pair[1] != pair[2]:
                                   comparisons.add(key)
                           # A single t.Errorf can span separate JSON events. Ignore t.Log output.
@@ -6858,17 +6863,17 @@ checks:
               return Path(tempfile.gettempdir())
 
 
+          CHECKMATE_EOF
+      - name: load-5
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
           def _node_find_executable(env: Mapping[str, str] | None) -> Optional[str]:
               if env is not None and "PATH" in env:
                   path_val = env["PATH"]
                   if not path_val:
                       return None
                   return shutil.which("node", path=path_val)
-          CHECKMATE_EOF
-      - name: load-5
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               return shutil.which("node")
 
 
@@ -8564,6 +8569,11 @@ checks:
                           cfg.repo_root, cfg.head_rev, wt_head, tmp_root=work_root, env=eff_env
                       )
                   except RuntimeError as exc:
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                       v = Violation(
                           verdict=Verdict.ERROR_HARNESS,
                           cell="1",
@@ -8572,11 +8582,6 @@ checks:
                           downgraded_by_label=False,
                       )
                       return MatrixReport(
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           verdict=Verdict.ERROR_HARNESS,
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
