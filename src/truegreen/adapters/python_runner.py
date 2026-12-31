@@ -485,6 +485,18 @@ def _py_tmp_root(env: Mapping[str, str]) -> Path:
     return Path(tempfile.gettempdir())
 
 
+def _py_test_env(wt_dir: Path, env: Mapping[str, str], tmp_root: Path) -> dict[str, str]:
+    child = _base_child_env(env, tmp_root)
+    src = wt_dir / "src"
+    if src.is_dir() and not src.is_symlink() and any(
+        (wt_dir / name).is_file() for name in ("pyproject.toml", "setup.cfg", "setup.py")
+    ):
+        # Each matrix cell must import its own package before any installed copy.
+        existing = child.get("PYTHONPATH")
+        child["PYTHONPATH"] = str(src.resolve()) + (os.pathsep + existing if existing else "")
+    return child
+
+
 class PythonPytestAdapter:
     name = "pytest"
     wolfi_package = "py3.13-pytest"
@@ -523,7 +535,7 @@ class PythonPytestAdapter:
     ) -> tuple[set[str], Optional[str]]:
         py = resolve_python_executable(env)
         tmp_root = _py_tmp_root(env)
-        child_env = _base_child_env(env, tmp_root)
+        child_env = _py_test_env(wt_dir, env, tmp_root)
         try:
             proc = subprocess.run(
                 [py, "-m", "pytest", "--collect-only", "-q"],
@@ -571,7 +583,7 @@ class PythonPytestAdapter:
 
         py = resolve_python_executable(env)
         tmp_root = _py_tmp_root(env)
-        child_env = _base_child_env(env, tmp_root)
+        child_env = _py_test_env(wt_dir, env, tmp_root)
         xml_path: Optional[Path] = None
 
         try:
@@ -701,7 +713,7 @@ class PythonUnittestAdapter:
     ) -> tuple[set[str], Optional[str]]:
         py = resolve_python_executable(env)
         tmp_root = _py_tmp_root(env)
-        child_env = _base_child_env(env, tmp_root)
+        child_env = _py_test_env(wt_dir, env, tmp_root)
         out_path: Optional[Path] = None
 
         try:
@@ -756,7 +768,7 @@ class PythonUnittestAdapter:
 
         py = resolve_python_executable(env)
         tmp_root = _py_tmp_root(env)
-        child_env = _base_child_env(env, tmp_root)
+        child_env = _py_test_env(wt_dir, env, tmp_root)
         out_path: Optional[Path] = None
 
         try:

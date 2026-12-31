@@ -5952,6 +5952,18 @@ checks:
               return Path(tempfile.gettempdir())
 
 
+          def _py_test_env(wt_dir: Path, env: Mapping[str, str], tmp_root: Path) -> dict[str, str]:
+              child = _base_child_env(env, tmp_root)
+              src = wt_dir / "src"
+              if src.is_dir() and not src.is_symlink() and any(
+                  (wt_dir / name).is_file() for name in ("pyproject.toml", "setup.cfg", "setup.py")
+              ):
+                  # Each matrix cell must import its own package before any installed copy.
+                  existing = child.get("PYTHONPATH")
+                  child["PYTHONPATH"] = str(src.resolve()) + (os.pathsep + existing if existing else "")
+              return child
+
+
           class PythonPytestAdapter:
               name = "pytest"
               wolfi_package = "py3.13-pytest"
@@ -5990,7 +6002,7 @@ checks:
               ) -> tuple[set[str], Optional[str]]:
                   py = resolve_python_executable(env)
                   tmp_root = _py_tmp_root(env)
-                  child_env = _base_child_env(env, tmp_root)
+                  child_env = _py_test_env(wt_dir, env, tmp_root)
                   try:
                       proc = subprocess.run(
                           [py, "-m", "pytest", "--collect-only", "-q"],
@@ -6038,7 +6050,7 @@ checks:
 
                   py = resolve_python_executable(env)
                   tmp_root = _py_tmp_root(env)
-                  child_env = _base_child_env(env, tmp_root)
+                  child_env = _py_test_env(wt_dir, env, tmp_root)
                   xml_path: Optional[Path] = None
 
                   try:
@@ -6168,7 +6180,7 @@ checks:
               ) -> tuple[set[str], Optional[str]]:
                   py = resolve_python_executable(env)
                   tmp_root = _py_tmp_root(env)
-                  child_env = _base_child_env(env, tmp_root)
+                  child_env = _py_test_env(wt_dir, env, tmp_root)
                   out_path: Optional[Path] = None
 
                   try:
@@ -6223,7 +6235,7 @@ checks:
 
                   py = resolve_python_executable(env)
                   tmp_root = _py_tmp_root(env)
-                  child_env = _base_child_env(env, tmp_root)
+                  child_env = _py_test_env(wt_dir, env, tmp_root)
                   out_path: Optional[Path] = None
 
                   try:
@@ -6852,6 +6864,11 @@ checks:
                   if not path_val:
                       return None
                   return shutil.which("node", path=path_val)
+          CHECKMATE_EOF
+      - name: load-5
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               return shutil.which("node")
 
 
@@ -6870,11 +6887,6 @@ checks:
               found: list[str] = []
               for root, dirs, files in os.walk(wt_dir):
                   dirs[:] = sorted(d for d in dirs if d not in _NODE_IGNORED_DIRS)
-          CHECKMATE_EOF
-      - name: load-5
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                   root_path = Path(root)
                   for fname in sorted(files):
                       rel = (root_path / fname).relative_to(wt_dir).as_posix()
@@ -8560,6 +8572,11 @@ checks:
                           downgraded_by_label=False,
                       )
                       return MatrixReport(
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           verdict=Verdict.ERROR_HARNESS,
                           exit_code=EXIT_HARNESS,
                           base_rev=cfg.base_rev,
@@ -8575,11 +8592,6 @@ checks:
                           wt_head,
                           wt_base,
                           changed_files,
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           cfg.runner,
                           cfg.test_cmd,
                           cfg.junit_path,

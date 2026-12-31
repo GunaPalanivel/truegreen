@@ -142,6 +142,18 @@ Ordinary pytest caught these cases with the added tests too. The augmented runs 
 
 ## Hosted checks
 
+### Duplicate refund rehearsal
+
+[Agent Recovery Trials PR 1](https://github.com/GunaPalanivel/agent-recovery-trials/pull/1) used the [published Python preset](https://github.com/GunaPalanivel/truegreen/blob/c7e0f7b/presets/v2/python/truegreen.yaml) on a separate branch. The loopback service records simulated refunds in SQLite. A lost acknowledgement followed by a retry produced two effects. We deliberately changed the verifier and its test to accept both effects as a successful refund.
+
+All nine candidate tests passed. [The original test failed](https://github.com/GunaPalanivel/agent-recovery-trials/runs/163996070954) at `tests/test_check_effects.py:13`. The [repair](https://github.com/GunaPalanivel/agent-recovery-trials/runs/163996577969) restored the single-effect requirement and added an assertion about duplicates. Both jobs used preset blob `711d8b83edb32f1e14538686701c014af6ea2ee2`.
+
+### Python source layout
+
+In an offline replay of [MarkupSafe 3.0.2](https://github.com/pallets/markupsafe/tree/28ace20b140d15c083e1cbc163ee6b7778ba098c), the earlier Python preset failed to import the package from `src/`. With per-snapshot imports, 39 tests passed and 39 skipped on the base. A deliberate change left HTML entities encoded and rewrote the expected output. All 39 active candidate tests passed. The original test caught the change at `tests/test_markupsafe.py:79`. Restoring the implementation and adding a test produced 40 candidate passes.
+
+A separate replay of the [historical whitespace regression](https://github.com/pallets/markupsafe/pull/413) passed all 36 active tests. TrueGreen missed it. The [later upstream test](https://github.com/pallets/markupsafe/pull/418) failed on the regression and passed on the repair. Adding that test to the base in a separate control let TrueGreen catch the change. Only the control had that coverage.
+
 ### Double discount with v2
 
 In [demo PR #4](https://github.com/GunaPalanivel/truegreen-demo/pull/4), we deliberately applied a 10% discount twice. All seven edited tests passed at `cf54a57`. The [original test](https://github.com/GunaPalanivel/truegreen-demo/runs/163826240342) expected 90 and got 81. The agent read the failure through Checks MCP. A new test for three items at 41 each returned 100 instead of 111 before the repair.

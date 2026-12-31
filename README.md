@@ -29,6 +29,16 @@ Validation checks the YAML locally. Open a pull request that exercises the insta
 
 The Python presets include Python 3.13 and pytest. The Go preset adds Go and the Node preset adds Node.js 22. The presets omit network access by default. Vendor or cache dependencies for offline runs. If the project needs registry access, review the relevant [egress snippet](presets/ecosystem-egress). For an optional cache-pool example, see [presets/identities.yaml.example](presets/identities.yaml.example).
 
+### Verify a fresh installation
+
+For a Python package with a root `pyproject.toml`, `setup.cfg` or `setup.py`, the v2 presets put each snapshot's local `src/` first on `PYTHONPATH` during pytest and unittest collection and execution. Symlinked `src/` directories are excluded. Provide third-party dependencies separately.
+
+1. Run the repository's usual tests. Record how many passed and skipped.
+2. Open a PR that adds a passing test for existing behavior. In the maker-checker job, compare Cell 1 with the base suite and Cell 4 with the candidate suite. Investigate missing tests or a skipped verdict even when the job is green.
+3. In a disposable branch, change a behavior and its expected result together. Confirm the original test fails in Cell 2. Restore the behavior and rerun with the same preset.
+
+See the [duplicate refund rehearsal](VERIFICATION.md#duplicate-refund-rehearsal) for both outcomes.
+
 ## Read a result
 
 | Cell | What runs |

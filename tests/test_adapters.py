@@ -1135,3 +1135,24 @@ def test_go_numeric_comparison_requires_error_event(tmp_path: Path) -> None:
     assert classify("log", comparison) == FailureKind.OTHER
     assert classify("error", "Expected 42000000 for 42MiB, got timeout") == FailureKind.OTHER
     assert classify("error", "Expected 1 for input, got 1") == FailureKind.OTHER
+
+
+@pytest.mark.parametrize("adapter", [PythonPytestAdapter(), PythonUnittestAdapter()])
+def test_src_layout_uses_each_snapshot_for_collection_and_execution(tmp_path, adapter):
+    installed = _write_tree(tmp_path / "installed", {"ledger/__init__.py": "VALUE = 99"})
+    env = dict(os.environ, PYTHONPATH=str(installed))
+    for value in (1, 2):
+        tree = _write_tree(tmp_path / str(value), {
+            "pyproject.toml": '[project]\nname = "ledger"\nversion = "1.0"\n',
+            "src/ledger/__init__.py": f"VALUE = {value}\n",
+            "tests/test_value.py": (
+                "import unittest\nfrom ledger import VALUE\n"
+                f"class TestValue(unittest.TestCase):\n    def test_{value}(self):\n"
+                f"        self.assertEqual(VALUE, {value})\n"
+            ),
+        })
+        ids, error = adapter.collect_test_ids(tree, env, timeout=30)
+        assert error is None and len(ids) == 1
+        results = adapter.run(tree, env, timeout=30)
+        assert [(row.test_id, row.status) for row in results] == [(next(iter(ids)), "passed")]
+    assert env["PYTHONPATH"] == str(installed)
