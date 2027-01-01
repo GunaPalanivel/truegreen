@@ -6,6 +6,8 @@ The supplied Chainguard presets run PR code and tests in a Checks microVM with n
 
 Keep test credentials out of the check. If you enable dependency downloads, limit egress to the registries the project needs. When running the CLI locally, use a disposable environment for code you do not trust.
 
+For browser rehearsals, expose only a sample app with synthetic data and no payment connection. Keep the checker and its credentials outside the tunnel. Close the tunnel after the run and redact private URLs and account details before sharing reports.
+
 ## Protect the check
 
 A PR can propose changes to the check script the platform runs. truegreen reports edits to `.chainguard/` when its own integrity check runs. The `spec-change` label leaves those findings blocking.

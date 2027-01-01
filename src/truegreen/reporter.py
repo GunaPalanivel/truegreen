@@ -279,6 +279,7 @@ def _build_report_payload(
             }
             if report.approval is not None else None
         ),
+        **({"behavior": report.behavior} if report.behavior else {}),
         "cells": [
             {
                 "cell": c.cell,

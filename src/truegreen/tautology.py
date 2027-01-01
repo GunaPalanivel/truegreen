@@ -149,7 +149,10 @@ def _taut_collect_py_tests(
             for item in node.body:
                 if isinstance(
                     item, (ast.FunctionDef, ast.AsyncFunctionDef)
-                ) and item.name.startswith("test_"):
+                ) and item.name.startswith("test" if any(
+                    (_taut_dotted_name(base) or "").split(".")[-1] in {"TestCase", "IsolatedAsyncioTestCase"}
+                    for base in node.bases
+                ) else "test_"):
                     out.append((node, item))
     return out
 
@@ -607,6 +610,24 @@ def _taut_py_in_superset_sizes(
     return sizes
 
 
+def _taut_checked_values(fn, prefix=False):
+    values = set()
+    for node in ast.walk(fn):
+        expr = node.test if isinstance(node, ast.Assert) else None
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args:
+            if node.func.attr == "assertEqual" and not prefix:
+                values.add(ast.dump(node.args[0]))
+            elif node.func.attr == "assertTrue":
+                expr = node.args[0]
+        if (not prefix and isinstance(expr, ast.Compare) and len(expr.ops) == 1
+                and isinstance(expr.ops[0], ast.Eq)):
+            values.add(ast.dump(expr.left))
+        if (prefix and isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                and expr.func.attr in ("startswith", "endswith")):
+            values.add(ast.dump(expr.func.value))
+    return values
+
+
 def _taut_py_eq_count(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     count = 0
     for node in ast.walk(fn):
@@ -733,6 +754,11 @@ def check_test_weakening(
                             "value assertion weakened to 'is not None'",
                         )
                     )
+
+            lost = _taut_checked_values(b_fn) - _taut_checked_values(h_fn)
+            added = _taut_checked_values(h_fn, True) - _taut_checked_values(b_fn, True)
+            if lost & added:
+                findings.append((qname, h_fn.lineno, "exact comparison replaced with prefix or suffix check"))
 
             b_in_sizes = _taut_py_in_superset_sizes(b_fn)
             h_in_sizes = _taut_py_in_superset_sizes(h_fn)

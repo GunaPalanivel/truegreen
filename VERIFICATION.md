@@ -21,6 +21,32 @@ PYTHONPATH="$TRUEGREEN_ROOT/src" CHECKMATE_RUNNER=pytest \
 
 The approval fixture checks commit binding locally. It cannot verify a human review. Assertion comparisons use syntax and can flag equivalent rewrites. They do not establish intent. The checker missed the [help option regression](https://github.com/pallets/click/commit/26aa7bf3189e19a8a63890b1c2cc7eca24312d6f) and blocked the [ANSI change](https://github.com/pallets/click/commit/2468b70997a6ec27ced4b4867954c90da3f92075) for other output changes.
 
+## Preview a PR summary
+
+Use an independently trusted checkout on the host. Keep GitHub credentials outside the guest. The script supports open, same-repository PRs with the current Chainguard presubmit and the `truegreen / maker-checker` job. With neither mode selected it does nothing.
+
+```sh
+python -I scripts/pr_summary.py --preview --repo "$OWNER_REPO" --pr "$PR" \
+  --run "$RUN_UUID" --attempt "$ATTEMPT"
+```
+
+Review the candidate, tested merge and check link. Guest results are advisory. The script checks the job attempt, log digest, revisions and current GitHub check. It leaves missing omission counts unknown. It never changes approvals or check status.
+
+To publish with an authorized user account, replace `--preview` with `--publish --author-id "$EXPECTED_USER_ID"`. Use a single trusted publisher host per repository. The command creates a public conversation comment or updates the account's existing marked comment. An identical replay leaves the comment untouched. Duplicate owned comments stop publication. The local lock cannot serialize separate hosts. After an interrupted write, inspect the PR before retrying. Clear a stale lock in your home directory only after checking that no publisher is running.
+
+## Check the GitHub SARIF target
+
+From a trusted host, preview the current PR and its tested merge before granting write access.
+
+```sh
+python -I scripts/publish_sarif.py --preview --repo "$OWNER_REPO" --pr "$PR" \
+  --run "$RUN_UUID" --attempt "$ATTEMPT"
+```
+
+The preview reads the current check and compares the tested commit with GitHub's PR merge ref. Chainguard can build a different commit from GitHub. When the IDs differ, keep the local export. Identical file trees do not establish that the same commit ran.
+
+For an authorized upload to a matching merge, replace `--preview` with `--publish`. The command refuses incomplete or unmapped results, checks the current evidence again and sends one report. It checks processing for up to 12 polls and verifies the resulting commit, ref, tool and category. If processing remains pending, inspect the printed upload ID before retrying. Neither mode changes the checker verdict. With neither mode selected the command makes no requests.
+
 ## Export a local SARIF report
 
 Use a trusted checkout. Save the JSON object after `CHECKMATE_REPORT_JSON: ` as `report.json`. Match its base, candidate and tested revision to the hosted run first. Nested checks can print reports for other commits.
@@ -116,11 +142,37 @@ Ordinary pytest caught these cases with the added tests too. The augmented runs 
 
 ## Hosted checks
 
+### Duplicate refund rehearsal
+
+[Agent Recovery Trials PR 1](https://github.com/GunaPalanivel/agent-recovery-trials/pull/1) used the [published Python preset](https://github.com/GunaPalanivel/truegreen/blob/c7e0f7b/presets/v2/python/truegreen.yaml) on a separate branch. The loopback service records simulated refunds in SQLite. A lost acknowledgement followed by a retry produced two effects. We deliberately changed the verifier and its test to accept both effects as a successful refund.
+
+All nine candidate tests passed. [The original test failed](https://github.com/GunaPalanivel/agent-recovery-trials/runs/163996070954) at `tests/test_check_effects.py:13`. The [repair](https://github.com/GunaPalanivel/agent-recovery-trials/runs/163996577969) restored the single-effect requirement and added an assertion about duplicates. Both jobs used preset blob `711d8b83edb32f1e14538686701c014af6ea2ee2`.
+
+### Python source layout
+
+In an offline replay of [MarkupSafe 3.0.2](https://github.com/pallets/markupsafe/tree/28ace20b140d15c083e1cbc163ee6b7778ba098c), the earlier Python preset failed to import the package from `src/`. With per-snapshot imports, 39 tests passed and 39 skipped on the base. A deliberate change left HTML entities encoded and rewrote the expected output. All 39 active candidate tests passed. The original test caught the change at `tests/test_markupsafe.py:79`. Restoring the implementation and adding a test produced 40 candidate passes.
+
+A separate replay of the [historical whitespace regression](https://github.com/pallets/markupsafe/pull/413) passed all 36 active tests. TrueGreen missed it. The [later upstream test](https://github.com/pallets/markupsafe/pull/418) failed on the regression and passed on the repair. Adding that test to the base in a separate control let TrueGreen catch the change. Only the control had that coverage.
+
+### Go and Node fork replays
+
+In [Docker go-units](https://github.com/GunaPalanivel/go-units/pull/1), we reapplied the [reverted threshold](https://github.com/docker/go-units/commit/2d3bf9345579283aa6711d362a19f6cf222e3924). All 24 candidate tests passed. [The original test failed](https://github.com/GunaPalanivel/go-units/runs/164082524590) at 46 and 59 minutes. The reverse check also flagged the changed test as a rubber stamp. That secondary warning was incorrect. The test distinguishes the two implementations. [The repair](https://github.com/GunaPalanivel/go-units/runs/164084739489) passed both suites.
+
+In [filesize.js](https://github.com/GunaPalanivel/filesize.js/pull/1), restoring the source and tests from before [the upstream fix](https://github.com/avoidwork/filesize.js/pull/499) formatted 1005 bytes as 1 kB instead of 1.01 kB. [The check](https://github.com/GunaPalanivel/filesize.js/runs/164082557121) reported two missing tests and one original failure. [The repair](https://github.com/GunaPalanivel/filesize.js/runs/164084725451) passed 329 tests. The default Node command also runs a benchmark file outside the unit suite.
+
+### Hosted MarkupSafe fork
+
+We copied the Python preset into a [fork of MarkupSafe](https://github.com/GunaPalanivel/markupsafe/pull/1). The [historical replay](https://github.com/GunaPalanivel/markupsafe/runs/164012260047) passed despite extra whitespace. With the later upstream test on the base, [the same behavior failed](https://github.com/GunaPalanivel/markupsafe/runs/164012234277) and [the repair passed](https://github.com/GunaPalanivel/markupsafe/runs/164013233852).
+
+In a separate planted regression, a plain text export displayed `Stone &amp; Co` instead of `Stone & Co`. All 36 active candidate tests passed after we edited the expected output. [The original assertion failed](https://github.com/GunaPalanivel/markupsafe/runs/164012865793) at `tests/test_markupsafe.py:72`. [The repair](https://github.com/GunaPalanivel/markupsafe/runs/164013236887) passed all 36 original and 37 candidate tests. Each job skipped 17 tests. All five runs used preset blob `7119f02da33c6becd7a45ded736fd77146b3188e`. We installed the preset ourselves.
+
 ### Double discount with v2
 
 In [demo PR #4](https://github.com/GunaPalanivel/truegreen-demo/pull/4), we deliberately applied a 10% discount twice. All seven edited tests passed at `cf54a57`. The [original test](https://github.com/GunaPalanivel/truegreen-demo/runs/163826240342) expected 90 and got 81. The agent read the failure through Checks MCP. A new test for three items at 41 each returned 100 instead of 111 before the repair.
 
 The [repair at d813d21](https://github.com/GunaPalanivel/truegreen-demo/runs/163826915130) passed all seven original tests and eight candidate tests. The reverse comparison skipped the empty source diff because the repair restored the base implementation. The rehearsal base `a490ab9` and both commits used the same Python preset, Git blob `711d8b83edb32f1e14538686701c014af6ea2ee2`. This pre-event rehearsal targeted a separate branch.
+
+On December 31, 2026, we ran the two versions of `cart.py` behind the same sample checkout. Two Firedrill profiles, one on desktop and one on a phone, applied `SAVE10` to a $1 notebook. Both completed the task on both versions. Both reported $0.81 at `cf54a57` and $0.90 at `d813d21`. They stopped before payment. The private simulation reports describe those two sessions per version. The public Check links above show the test results.
 
 ### Original discount rehearsal
 

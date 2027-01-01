@@ -229,7 +229,8 @@ def _run_bundled_check(
         if not k.startswith(("CHECKMATE_", "CHAINGUARD_", "CG_"))
     }
     env["CHAINGUARD_BASE_REVISION"] = base_rev
-    env["TMPDIR"] = runner.default_vars.get("TMPDIR", "/var/tmp")
+    # Concurrent presets must not overwrite each other's truegreen_runner.py.
+    env["TMPDIR"] = str(runner.script_path.parent)
     env["CHECKMATE_RUN_HEAD_TESTS"] = runner.default_vars.get("CHECKMATE_RUN_HEAD_TESTS", "true")
     env["CHECKMATE_ALLOW_SPEC_LABEL"] = runner.default_vars.get("CHECKMATE_ALLOW_SPEC_LABEL", "spec-change")
     env["CHECKMATE_PR_LABELS"] = ""
@@ -871,3 +872,15 @@ def test_external_ground_truth_calibration_matrix(
     overall_recall = total_tp / (total_tp + total_fn)
     assert precision == pytest.approx(1.0)
     assert overall_recall == pytest.approx((16 - total_skipped) / (20 - total_skipped))
+
+
+def test_source_only_reports_missing_reverse_evidence(tmp_path, bundled_runner):
+    repo, base = _init_repo(tmp_path, {
+        "price.py": "def price(n): return n + n",
+        "test_price.py": "from price import price\ndef test_price(): assert price(3) == 6",
+    }, "refactor")
+    _commit_changes(repo, {"price.py": "def price(n): return 2 * n"}, "refactor")
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "PASS"
+    assert "No changed tests" in result.report["agent_directive"]
+    assert "price.py" in result.report["agent_directive"]

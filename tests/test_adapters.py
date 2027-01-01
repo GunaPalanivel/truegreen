@@ -467,7 +467,11 @@ def test_go_inventory_includes_executed_examples(tmp_path: Path) -> None:
         },
     )
     example_ids = {".::ExampleAdd", ".::ExampleAdd_negative"}
-    results = adapter.run(wt, env, timeout=60)
+    from truegreen.config import compute_cell_timeout
+
+    # A cold Go cache includes compilation of the standard library.
+    results = adapter.run(wt, env, timeout=compute_cell_timeout(None, 4))
+    assert not [r for r in results if r.failure_kind == FailureKind.INFRA], results
     assert example_ids <= {r.test_id for r in results if r.status == "passed"}
 
     collected, err = adapter.collect_test_ids(wt, env, timeout=60)
@@ -1115,3 +1119,86 @@ def test_go_multiline_comparison_requires_error_events(tmp_path: Path) -> None:
     assert classify(["error", "error-continue", "error-continue"]) == FailureKind.ASSERTION
     assert classify(["log", "log-continue", "log-continue"]) == FailureKind.OTHER
     assert classify(["error", "error-continue", "log-continue"]) == FailureKind.OTHER
+
+
+def test_go_comparison_requires_error_event(tmp_path: Path) -> None:
+    from truegreen.adapters.go_runner import _go_parse_json_events
+
+    def classify(kind, message):
+        test = dict(Package="github.com/dustin/go-humanize", Test="TestByteParsing")
+        event = dict(test, Action="output", Output=f"    bytes_test.go:57: {message}\n")
+        if kind:
+            event["OutputType"] = kind
+        raw = json.dumps(event) + "\n" + json.dumps(dict(test, Action="fail"))
+        results, _ = _go_parse_json_events(raw, tmp_path, test["Package"])
+        return results[0].failure_kind
+
+    quoted = "Expected 'About an hour' but got '46 minutes'"
+    assert classify("error", quoted) == FailureKind.ASSERTION
+    assert classify("log", quoted) == FailureKind.OTHER
+    assert classify(None, quoted) == FailureKind.OTHER
+    assert classify("error", "Expected 'x' but got 'x'") == FailureKind.OTHER
+    assert classify("error", "Expected 'x' but got timeout") == FailureKind.OTHER
+    comparison = "Expected 42000000 for 42MiB, got 44040192"
+    assert classify("error", comparison) == FailureKind.ASSERTION
+    assert classify(None, comparison) == FailureKind.OTHER
+    assert classify("log", comparison) == FailureKind.OTHER
+    assert classify("error", "Expected 42000000 for 42MiB, got timeout") == FailureKind.OTHER
+    assert classify("error", "Expected 1 for input, got 1") == FailureKind.OTHER
+
+
+@pytest.mark.parametrize("adapter", [PythonPytestAdapter(), PythonUnittestAdapter()])
+def test_src_layout_uses_each_snapshot_for_collection_and_execution(tmp_path, adapter):
+    installed = _write_tree(tmp_path / "installed", {"ledger/__init__.py": "VALUE = 99"})
+    env = dict(os.environ, PYTHONPATH=str(installed))
+    for value in (1, 2):
+        tree = _write_tree(tmp_path / str(value), {
+            "pyproject.toml": '[project]\nname = "ledger"\nversion = "1.0"\n',
+            "src/ledger/__init__.py": f"VALUE = {value}\n",
+            "tests/test_value.py": (
+                "import unittest\nfrom ledger import VALUE\n"
+                f"class TestValue(unittest.TestCase):\n    def test_{value}(self):\n"
+                f"        self.assertEqual(VALUE, {value})\n"
+            ),
+        })
+        ids, error = adapter.collect_test_ids(tree, env, timeout=30)
+        assert error is None and len(ids) == 1
+        results = adapter.run(tree, env, timeout=30)
+        assert [(row.test_id, row.status) for row in results] == [(next(iter(ids)), "passed")]
+    assert env["PYTHONPATH"] == str(installed)
+
+def test_unittest_suffix_and_overlapping_names(tmp_path: Path) -> None:
+    case = "import unittest\nclass Colors(unittest.TestCase):\n    def test_red(self): self.assertEqual(34, 31)\n"
+    wt = _write_tree(tmp_path / "project", {
+        "colors/__init__.py": "",
+        "colors/tests/__init__.py": "",
+        "colors/tests/ansi_test.py": case,
+        "tests/test_overlap_test.py": case,
+    })
+    adapter = PythonUnittestAdapter()
+    env = _host_env(tmp_path)
+    ids, err = adapter.collect_test_ids(wt, env, timeout=30)
+    assert err is None and len(ids) == 2
+    results = adapter.run(wt, env, timeout=30)
+    assert len(results) == 2 and all(r.status == "failed" for r in results)
+
+
+def test_unittest_empty_discovery_is_inconclusive(tmp_path: Path) -> None:
+    wt = _write_tree(tmp_path / "project", {"tests/test_empty.py": "import unittest\n"})
+    adapter = PythonUnittestAdapter()
+    env = _host_env(tmp_path)
+    ids, err = adapter.collect_test_ids(wt, env, timeout=30)
+    assert not ids and err and "no tests" in err
+    results = adapter.run(wt, env, timeout=30)
+    assert len(results) == 1 and results[0].failure_kind == FailureKind.INFRA
+    assert adapter.run(wt, env, timeout=30, target_tests=[]) == []
+
+
+def test_mixed_unittest_and_standalone_function(tmp_path: Path) -> None:
+    wt = _write_tree(tmp_path / "mixed", {
+        "ansi_test.py": (
+            "import unittest\nclass Colors(unittest.TestCase):\n"
+            "    def test_red(self): pass\ndef test_clear(): assert False\n"
+        ),
+    })
+    assert PythonPytestAdapter().detect(wt, [])

@@ -277,7 +277,8 @@ def _clean_check_env(base_rev: str, runner: BundledCheckRunner, extra_env: dict[
         if not k.startswith(("CHECKMATE_", "CHAINGUARD_", "CG_"))
     }
     env["CHAINGUARD_BASE_REVISION"] = base_rev
-    env["TMPDIR"] = runner.default_vars.get("TMPDIR", "/var/tmp")
+    # Concurrent presets must not overwrite each other's truegreen_runner.py.
+    env["TMPDIR"] = str(runner.script_path.parent)
     env["CHECKMATE_RUN_HEAD_TESTS"] = runner.default_vars.get("CHECKMATE_RUN_HEAD_TESTS", "true")
     env["CHECKMATE_ALLOW_SPEC_LABEL"] = runner.default_vars.get("CHECKMATE_ALLOW_SPEC_LABEL", "spec-change")
     env["CHECKMATE_PR_LABELS"] = ""
@@ -1536,3 +1537,109 @@ def test_reverse_text_stream_failure_requires_head_pass(
         assert result.report["verdict"] == "PASS", result.stdout
     else:
         assert "RUBBER_STAMP_TEST" in result.violation_verdicts, result.stdout
+
+def test_source_only_pass_explains_the_missing_comparison(tmp_path, bundled_runner):
+    repo, base, _ = _create_repo_base_head(
+        tmp_path,
+        {"labels.py": "def normalize(text): return ' '.join(text.split())\n",
+         "tests/test_labels.py": "from labels import normalize\ndef test_name(): assert normalize('A B') == 'A B'\n"},
+        {"labels.py": "def normalize(text): return text.strip()\n"},
+        name="source-only-label",
+    )
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "PASS"
+    assert "No changed tests" in result.report["verdict_reason"]
+    assert "labels.py" in result.report["verdict_reason"]
+
+
+def test_protected_contract_outlives_weak_assertion(tmp_path, bundled_runner):
+    repo, base, head = _create_repo_base_head(tmp_path, {
+        "cart.py": _BASE_CART_PY,
+        "test_cart.py": _BASE_TEST_CART_PY.replace("== 90", "> 0"),
+        ".chainguard/truegreen_contract.py":
+            "ENFORCE = True\nfrom cart import calc_total\ndef verify(): return calc_total(100, 10) == 90\n",
+    }, {"cart.py": _BASE_CART_PY.replace("price - discount", "price")})
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "CONTRACT_BREAK"
+    assert result.report["head_rev"] == head
+    assert result.report["cells"][3]["status"] == "SKIPPED"
+
+
+def test_report_test_only_scope(tmp_path, bundled_runner):
+    repo, base, _ = _create_repo_base_head(tmp_path, {
+        "cart.py": _BASE_CART_PY, "test_cart.py": _BASE_TEST_CART_PY,
+    }, {"test_cart.py": _BASE_TEST_CART_PY.replace("== 90", "== (90)")})
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "PASS"
+    assert "Cell 3 skipped" in result.report["verdict_reason"]
+
+
+def test_invalid_contract_baseline_cannot_pass(tmp_path, bundled_runner):
+    repo, base, _ = _create_repo_base_head(tmp_path, {
+        "cart.py": _BASE_CART_PY, "test_cart.py": _BASE_TEST_CART_PY,
+        ".chainguard/truegreen_contract.py": "def verify(): return False\n",
+    }, {"cart.py": _BASE_CART_PY + "rate = 1\n"})
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["exit_code"] == 2
+
+
+def test_candidate_cannot_replace_contract(tmp_path, bundled_runner):
+    path = ".chainguard/truegreen_contract.py"
+    repo, base, _ = _create_repo_base_head(tmp_path, {
+        "cart.py": _BASE_CART_PY, "test_cart.py": _BASE_TEST_CART_PY,
+        path: "def verify(): return True\n",
+    }, {path: "def verify(): return False\n"})
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "HARNESS_INTEGRITY_VIOLATION"
+
+
+def test_unconfigured_prior_assertion_replay(tmp_path, bundled_runner):
+    original = (
+        "import unittest\nfrom cart import label\nclass TestLabel(unittest.TestCase):\n"
+        "    def testLabel(self): self.assertEqual(label(), 'Total 90')\n"
+    )
+    repo, old, base = _create_repo_base_head(tmp_path, {
+        "cart.py": "def label(): return 'Total 90'\n", "test_cart.py": original,
+    }, {"test_cart.py": original.replace("assertEqual(label(), 'Total 90')",
+                                         "assertTrue(label().startswith('Total'))")})
+    _write_files(repo, {"cart.py": "def label(): return 'Total 80'\n"})
+    _git(repo, "commit", "-am", "price change")
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "BEHAVIOR_DRIFT"
+    assert old[:12] in result.report["violations"][0]["message"]
+
+
+def test_advisory_behavior_pair(tmp_path, bundled_runner):
+    repo, base, _ = _create_repo_base_head(tmp_path, {
+        "cart.py": _BASE_CART_PY,
+        "test_cart.py": _BASE_TEST_CART_PY.replace("== 90", "> 0"),
+        ".chainguard/truegreen_contract.py":
+            "from cart import calc_total\ndef observe(): return str(calc_total(100,10))\n",
+    }, {"cart.py": _BASE_CART_PY.replace("price - discount", "price")})
+    report = _run_bundled_check(repo, base, bundled_runner).report
+    assert report["exit_code"] == 0
+    assert report["behavior"] == {"expected": "90", "observed": "100", "mode": "advisory"}
+    assert "advisory" in report["verdict_reason"].lower()
+
+
+@pytest.mark.parametrize("meaningful", [True, False])
+def test_new_cleanup_step_requires_a_discriminating_assertion(tmp_path, bundled_runner, meaningful):
+    base = "import re\nclean = re.compile('!')\ndef render(text):\n    return text.replace('!', '')\n"
+    head = "import re\nclean = re.compile('!')\ndef render(text):\n    result = clean.sub('', text)\n    return result\n"
+    assertion = "== 'hello'" if meaningful else "!= 'unrelated'"
+    suite = (
+        "import pytest\nfrom render import render\n"
+        "@pytest.mark.parametrize('value', ['hello', pytest.param('skip', marks=pytest.mark.skip)])\n"
+        "def test_render(value): "
+    )
+    repo, rev, _ = _create_repo_base_head(tmp_path, {
+        "render.py": base,
+        "test_render.py": suite + "assert render(value) == 'hello'\n",
+    }, {
+        "render.py": head,
+        "test_render.py": suite + f"assert render(value + '!') {assertion}\n",
+    })
+    report = _run_bundled_check(repo, rev, bundled_runner).report
+    assert report["verdict"] == ("PASS" if meaningful else "RUBBER_STAMP_TEST")
+    if meaningful:
+        assert any("fault" in item["title"] for item in report["notices"])

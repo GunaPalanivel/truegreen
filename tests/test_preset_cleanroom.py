@@ -278,7 +278,8 @@ def _run_preset(
         if not k.startswith(("CHECKMATE_", "CHAINGUARD_", "CG_"))
     }
     env["CHAINGUARD_BASE_REVISION"] = base_rev
-    env["TMPDIR"] = runner.default_vars.get("TMPDIR", "/var/tmp")
+    # Concurrent presets must not overwrite each other's truegreen_runner.py.
+    env["TMPDIR"] = str(runner.script_path.parent)
     env["CHECKMATE_RUN_HEAD_TESTS"] = runner.default_vars.get(
         "CHECKMATE_RUN_HEAD_TESTS", "true"
     )
@@ -667,3 +668,17 @@ def test_presets_bind_the_hosted_pull_request(
 ) -> None:
     for runner in (go_preset_runner, node_preset_runner, single_file_preset_runner):
         assert runner.default_vars.get("CHECKMATE_PR_NUMBER") == "${{ context.github.pull_request.number }}"
+
+
+def test_suffix_unittest_catches_regression(tmp_path, single_file_preset_runner):
+    repo, base = _create_repo_base_head(tmp_path, {
+        "color.py": "RED = 31",
+        "color_test.py": (
+            "import unittest\nfrom color import RED\n"
+            "class Colors(unittest.TestCase):\n"
+            "    def test_red(self): self.assertEqual(RED, 31)\n"
+        ),
+    }, {"color.py": "RED = 34"}, name="suffix")
+    result = _run_preset(repo, base, single_file_preset_runner)
+    assert result.report["baseline_pass_count"] == 1
+    assert result.report["verdict"] == "BEHAVIOR_DRIFT"
