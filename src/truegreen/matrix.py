@@ -688,6 +688,72 @@ def _mat_contract(cfg: TruegreenConfig, env: Mapping[str, str], base: Path, head
     return None
 
 
+def _mat_input_replay(cfg, env, work, rel):
+    """Compare one simple numeric export in fresh processes. Never infer a blocking contract."""
+    if "/" in rel or not rel.endswith(".py") or not rel[:-3].isidentifier():
+        return None
+    try:
+        paths = [work / side / rel for side in ("base", "head")]
+        if any(p.is_symlink() or not p.is_file() or p.stat().st_size > 131072 for p in paths):
+            return None
+        before, after = [ast.parse(p.read_bytes()) for p in paths]
+        candidates = []
+        def exports(tree):
+            for stmt in tree.body:
+                yield stmt
+                if isinstance(stmt, ast.If):
+                    yield from stmt.body
+                    yield from stmt.orelse
+
+        unchanged = {ast.dump(n) for n in exports(after)}
+        for node in exports(before):
+            if (isinstance(node, ast.FunctionDef) and not node.decorator_list
+                    and len(node.body) == 1 and isinstance(node.body[0], ast.Return)
+                    and isinstance(node.body[0].value, ast.BinOp)
+                    and not any(isinstance(x, ast.Call) for x in ast.walk(node))
+                    and 1 <= len(node.args.args) <= 2):
+                name = node.name
+                args = [(17, 3), (29, 5)] if len(node.args.args) == 2 else [(17,), (29,)]
+            elif (isinstance(node, ast.Assign) and len(node.targets) == 1
+                  and isinstance(node.targets[0], ast.Name)
+                  and ast.unparse(node.value) == "operator.itemgetter(0)"):
+                name = node.targets[0].id
+                args = [(bytes((17, 3)),), (bytes((29, 5)),)]
+            else:
+                continue
+            if not name.startswith("_") and ast.dump(node) not in unchanged:
+                candidates.append((name, args))
+        if len(candidates) != 1:
+            return None
+        name, args = candidates[0]
+        child = build_child_env(env, cfg.tmp_root)
+        values = []
+        for rev, side in ((cfg.base_rev, "base"), (cfg.head_rev, "head")):
+            root = work / ("sample-" + side)
+            export_archive_tree(cfg.repo_root, rev, root, tmp_root=work, env=env)
+            output = work / ("sample-" + side + ".json")
+            program = (
+                "import runpy, sys, json\n"
+                "fn = runpy.run_path(sys.argv[1])[sys.argv[2]]\n"
+                f"values = [fn(*a) for a in {args + args[:1]!r}]\n"
+                "if all(type(v) is int and v.bit_length() <= 64 for v in values):\n"
+                "    with open(sys.argv[3], 'x') as f: json.dump(values, f)\n"
+            )
+            subprocess.run([sys.executable, "-I", "-B", "-c", program, rel, name, str(output)],
+                           cwd=root, env=child, timeout=5, check=True, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if output.is_symlink() or not output.is_file() or output.stat().st_size > 96:
+                return None
+            values.append(output.read_bytes())
+        if values[0] != values[1]:
+            return Notice("warning", "Input replay differed",
+                          f"{name} returned different results across revisions for {args + args[:1]!r}. "
+                          "Review the intended behavior.", file=rel)
+    except (OSError, SyntaxError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return Notice("notice", "Input replay unavailable", "No comparable integer outputs.", file=rel)
+    return None
+
+
 def _mat_prior_test(cfg, env, work, adapters, dep_plan, notices):
     """Check one historical test edit, using clean exports for each run."""
     runner = next((a for a in adapters if a.name in ("unittest", "pytest")), None)
@@ -695,18 +761,19 @@ def _mat_prior_test(cfg, env, work, adapters, dep_plan, notices):
         return None
     current = cfg.base_rev
     try:
-        # Cross at most two Markdown-only commits. Stop at any source or policy edit.
+        # Cross at most two documentation or Python implementation edits.
         for _ in range(3):
             previous = _mat_resolve_commit(cfg.repo_root, current + "^1", work, env)
             if not previous:
-                notices.append(Notice("notice", "Earlier tests unavailable",
+                notices.append(Notice("warning", "Earlier tests unavailable",
                                       "No first parent available for historical comparison."))
                 return None
             changes = get_changed_files(cfg.repo_root, previous, current, env=env)
             changes = [c for c in changes if not (
                 c.surface == FileSurface.OTHER and c.path.endswith(".md")
                 and c.status in {"A", "M", "D"})]
-            if changes:
+            if changes and not all(c.surface == FileSurface.SRC and c.status == "M"
+                                   and c.path.endswith(".py") for c in changes):
                 break
             current = previous
         if len(changes) != 1:
@@ -2242,6 +2309,15 @@ def run_matrix(
                 "No changed tests to run against the original code. "
                 f"Check a boundary case for {src_paths[0]} against its documented behavior."
             )
+            if any(n.title == "Earlier tests unavailable" for n in notices):
+                directive = "Earlier tests unavailable. Fetch base history and rerun. " + directive
+            if (not behavior and not spec_override and len(src_paths) == 1 and cfg.run_head_tests
+                    and any(a.name in ("pytest", "unittest") for a in available_adapters)):
+                sample = _mat_input_replay(cfg, eff_env, work_root, src_paths[0])
+                if sample:
+                    notices.append(sample)
+                    if sample.level == "warning":
+                        directive = sample.title + ". See the input warning. " + directive
         if behavior.get("mode") == "advisory" and behavior["expected"] != behavior["observed"]:
             directive = "Advisory contract mismatch. " + directive
         for cell in cells:

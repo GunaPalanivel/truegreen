@@ -1660,3 +1660,47 @@ def test_prior_numeric_assertion_across_docs(tmp_path, bundled_runner):
     _write_files(repo, {"price.py": "def total(n): return n + n\n"})
     _git(repo, "commit", "-am", "repair")
     assert _run_bundled_check(repo, base, bundled_runner).report["verdict"] == "PASS"
+
+
+def test_source_replay_detects_repeated_and_unseen_inputs(tmp_path, bundled_runner):
+    base = {"cart.py": "def total(n): return 2 * n\n",
+            "test_cart.py": "from cart import total\ndef test_total(): assert total(3) == 6\n"}
+    for name, change, warn in [
+        ("constant", "def total(n): return 6\n", True),
+        ("stateful", "def total(n, calls=[]):\n    calls.append(n)\n    return n * 2 if len(calls) < 3 else 0\n", True),
+        ("equivalent", "def total(n): return n + n\n", False),
+    ]:
+        repo, rev, _ = _create_repo_base_head(tmp_path, base, {"cart.py": change}, name=name)
+        result = _run_bundled_check(repo, rev, bundled_runner)
+        assert result.report["verdict"] == "PASS"
+        assert ("Input replay differed" in result.report["agent_directive"]) == warn
+
+
+def test_prior_assertion_after_source_edit(tmp_path, bundled_runner):
+    test = "from price import total\ndef test_price(): assert total(3) == 6\n"
+    repo, old, _ = _create_repo_base_head(tmp_path, {
+        "price.py": "def total(n): return n * 2\n", "test_price.py": test,
+    }, {"test_price.py": test.replace("== 6", "> 0")})
+    _write_files(repo, {"price.py": "def total(n): return n + n\n"})
+    _git(repo, "commit", "-am", "equivalent implementation")
+    base = _git(repo, "rev-parse", "HEAD")
+    _write_files(repo, {"price.py": "def total(n): return n * 3\n"})
+    _git(repo, "commit", "-am", "regression")
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "BEHAVIOR_DRIFT"
+    assert old[:12] in result.report["violations"][0]["message"]
+
+
+def test_shallow_conditional_export_reports_both_limits(tmp_path, bundled_runner):
+    prefix = "import operator\nif True:\n    first = "
+    repo, base, _ = _create_repo_base_head(tmp_path, {
+        "codec.py": prefix + "operator.itemgetter(0)\n",
+        "test_codec.py": "from codec import first\ndef test_first(): assert first(b'AB') == 65\n",
+    }, {"codec.py": prefix + "lambda data: 65\n"})
+    shallow = tmp_path / "shallow"
+    _git(tmp_path, "clone", "--depth=2", repo.as_uri(), str(shallow))
+    assert _git(shallow, "rev-parse", "--is-shallow-repository") == "true"
+    report = _run_bundled_check(shallow, base, bundled_runner).report
+    assert report["verdict"] == "PASS"
+    assert "Earlier tests unavailable" in report["agent_directive"]
+    assert "Input replay differed" in report["agent_directive"]
