@@ -1643,3 +1643,20 @@ def test_new_cleanup_step_requires_a_discriminating_assertion(tmp_path, bundled_
     assert report["verdict"] == ("PASS" if meaningful else "RUBBER_STAMP_TEST")
     if meaningful:
         assert any("fault" in item["title"] for item in report["notices"])
+
+def test_prior_numeric_assertion_across_docs(tmp_path, bundled_runner):
+    test = "from price import total\ndef test_price(): assert total(3) == 6\n"
+    repo, old, _ = _create_repo_base_head(tmp_path, {
+        "price.py": "def total(n): return n * 2\n", "test_price.py": test,
+    }, {"test_price.py": test.replace("== 6", "> 0"), "notes.md": "price\n"})
+    _write_files(repo, {"notes.md": "updated\n"})
+    _git(repo, "commit", "-am", "docs")
+    base = _git(repo, "rev-parse", "HEAD")
+    _write_files(repo, {"price.py": "def total(n): return n * 3\n"})
+    _git(repo, "commit", "-am", "regression")
+    result = _run_bundled_check(repo, base, bundled_runner)
+    assert result.report["verdict"] == "BEHAVIOR_DRIFT"
+    assert old[:12] in result.report["violations"][0]["message"]
+    _write_files(repo, {"price.py": "def total(n): return n + n\n"})
+    _git(repo, "commit", "-am", "repair")
+    assert _run_bundled_check(repo, base, bundled_runner).report["verdict"] == "PASS"

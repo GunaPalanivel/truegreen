@@ -689,17 +689,26 @@ def _mat_contract(cfg: TruegreenConfig, env: Mapping[str, str], base: Path, head
 
 
 def _mat_prior_test(cfg, env, work, adapters, dep_plan, notices):
-    """Check a single test-only first-parent change, using clean exports for each run."""
+    """Check one historical test edit, using clean exports for each run."""
     runner = next((a for a in adapters if a.name in ("unittest", "pytest")), None)
     if runner is None:
         return None
-    previous = _mat_resolve_commit(cfg.repo_root, cfg.base_rev + "^1", work, env)
-    if not previous:
-        notices.append(Notice("notice", "Earlier tests unavailable",
-                              "No first parent available for historical comparison."))
-        return None
+    current = cfg.base_rev
     try:
-        changes = get_changed_files(cfg.repo_root, previous, cfg.base_rev, env=env)
+        # Cross at most two Markdown-only commits. Stop at any source or policy edit.
+        for _ in range(3):
+            previous = _mat_resolve_commit(cfg.repo_root, current + "^1", work, env)
+            if not previous:
+                notices.append(Notice("notice", "Earlier tests unavailable",
+                                      "No first parent available for historical comparison."))
+                return None
+            changes = get_changed_files(cfg.repo_root, previous, current, env=env)
+            changes = [c for c in changes if not (
+                c.surface == FileSurface.OTHER and c.path.endswith(".md")
+                and c.status in {"A", "M", "D"})]
+            if changes:
+                break
+            current = previous
         if len(changes) != 1:
             return None
         change = changes[0]

@@ -4276,6 +4276,15 @@ checks:
               return values
 
 
+          def _taut_integer_checks(fn):
+              for node in ast.walk(fn):
+                  expr = node.test if isinstance(node, ast.Assert) else None
+                  if (isinstance(expr, ast.Compare) and len(expr.ops) == 1
+                          and isinstance(expr.comparators[0], ast.Constant)
+                          and type(expr.comparators[0].value) is int):
+                      yield ast.dump(expr.left), type(expr.ops[0]), expr.comparators[0].value
+
+
           def _taut_py_eq_count(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
               count = 0
               for node in ast.walk(fn):
@@ -4403,6 +4412,14 @@ checks:
                                   )
                               )
 
+                      # Replay only when the original integer still satisfies the new bound.
+                      old_checks = set(_taut_integer_checks(b_fn))
+                      new_checks = set(_taut_integer_checks(h_fn))
+                      bounds = {ast.Gt: int.__gt__, ast.GtE: int.__ge__, ast.Lt: int.__lt__, ast.LtE: int.__le__}
+                      if any(left == right and op is ast.Eq and cmp in bounds and bounds[cmp](value, limit)
+                             for left, op, value in old_checks - new_checks
+                             for right, cmp, limit in new_checks - old_checks):
+                          findings.append((qname, h_fn.lineno, "exact comparison replaced with integer bound"))
                       lost = _taut_checked_values(b_fn) - _taut_checked_values(h_fn)
                       added = _taut_checked_values(h_fn, True) - _taut_checked_values(b_fn, True)
                       if lost & added:
@@ -5106,6 +5123,11 @@ checks:
               name: str
               wolfi_package: str
 
+          CHECKMATE_EOF
+      - name: load-4
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               def detect(self, wt_dir: Path, changed_files: list[ChangedFile]) -> bool: ...
 
               def is_available(
@@ -5144,11 +5166,6 @@ checks:
 
           def normalize_test_id(raw_id: str, wt_dir: Path) -> str:
               text = raw_id.strip()
-          CHECKMATE_EOF
-      - name: load-4
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               if not text:
                   return ""
 
@@ -6816,6 +6833,11 @@ checks:
                           )
                           continue
                       except OSError as exc:
+          CHECKMATE_EOF
+      - name: load-5
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                           all_results.append(
                               TestResult(
                                   test_id="<go>",
@@ -6841,11 +6863,6 @@ checks:
                                   test_id="<go>",
                                   scope="package",
                                   status="error",
-          CHECKMATE_EOF
-      - name: load-5
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                   failure_kind=fk if fk != FailureKind.OTHER else FailureKind.INFRA,
                                   message=msg,
                                   file=rel_file,
@@ -8439,17 +8456,26 @@ checks:
 
 
           def _mat_prior_test(cfg, env, work, adapters, dep_plan, notices):
-              """Check a single test-only first-parent change, using clean exports for each run."""
+              """Check one historical test edit, using clean exports for each run."""
               runner = next((a for a in adapters if a.name in ("unittest", "pytest")), None)
               if runner is None:
                   return None
-              previous = _mat_resolve_commit(cfg.repo_root, cfg.base_rev + "^1", work, env)
-              if not previous:
-                  notices.append(Notice("notice", "Earlier tests unavailable",
-                                        "No first parent available for historical comparison."))
-                  return None
+              current = cfg.base_rev
               try:
-                  changes = get_changed_files(cfg.repo_root, previous, cfg.base_rev, env=env)
+                  # Cross at most two Markdown-only commits. Stop at any source or policy edit.
+                  for _ in range(3):
+                      previous = _mat_resolve_commit(cfg.repo_root, current + "^1", work, env)
+                      if not previous:
+                          notices.append(Notice("notice", "Earlier tests unavailable",
+                                                "No first parent available for historical comparison."))
+                          return None
+                      changes = get_changed_files(cfg.repo_root, previous, current, env=env)
+                      changes = [c for c in changes if not (
+                          c.surface == FileSurface.OTHER and c.path.endswith(".md")
+                          and c.status in {"A", "M", "D"})]
+                      if changes:
+                          break
+                      current = previous
                   if len(changes) != 1:
                       return None
                   change = changes[0]
@@ -8472,6 +8498,11 @@ checks:
                       root = work / name
                       export_archive_tree(cfg.repo_root, rev, root, tmp_root=work, env=env)
                       path = root / rel
+          CHECKMATE_EOF
+      - name: load-6
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                       if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
                           raise ValueError("historical test path unavailable")
                       path.write_bytes(original)
@@ -8495,11 +8526,6 @@ checks:
 
 
           def _mat_cleanup_fault(cfg, env, work, adapter, child, source, test_id):
-          CHECKMATE_EOF
-      - name: load-6
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
               """Try one new regex deletion as an identity operation in disposable exports."""
               if cfg.deadline_epoch and cfg.deadline_epoch - time.time() < 30:
                   return None
@@ -9784,6 +9810,11 @@ checks:
                               status=(
                                   "ERROR"
                                   if c3_error
+          CHECKMATE_EOF
+      - name: load-7
+        shell: bash
+        script: |
+          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                   else "FAIL" if c3_violation else "PASS" if c3_pass + c3_fail else "SKIPPED"
                               ),
                               passed=c3_pass,
@@ -9819,11 +9850,6 @@ checks:
                               outcomes: dict[str, list[str]] = {}
                               for test in c4_results:
                                   if test.scope == "test" and test.test_id in stream_failures:
-          CHECKMATE_EOF
-      - name: load-7
-        shell: bash
-        script: |
-          cat <<'CHECKMATE_EOF' >> "${TMPDIR:-/var/tmp}/truegreen_runner.py"
                                       outcomes.setdefault(test.test_id, []).append(test.status)
                               confirmed_streams.update(tid for tid, states in outcomes.items() if states == ["passed"])
                           if adapter.name == "pytest":
