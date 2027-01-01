@@ -1337,3 +1337,18 @@ def test_bypass_hardcoded_branches_isolates_nested_function_scope(
     assert len(branch_notices) == 1
     assert "Function 'inner'" in branch_notices[0].message
     assert "Function 'outer'" not in branch_notices[0].message
+
+
+def test_integer_bound_must_keep_the_same_value_and_expression(tmp_path):
+    base, head = tmp_path / "original.py", tmp_path / "edited.py"
+    base.write_text("def test_price(): assert total(3) == 6\n")
+    for expr, expected in [
+        ("total(3) > 0", True), ("total(3) >= 6", True),
+        ("total(3) <= 6", True), ("total(3) < 7", True),
+        ("total(3) > 6", False), ("total(3) < 6", False),
+        ("total(4) > 0", False), ("total(3) == 7", False),
+        ("total(3) == 6; assert total(3) > 0", False),
+    ]:
+        head.write_text(f"def test_price(): assert {expr}\n")
+        found = check_test_weakening(base, head)
+        assert any("integer bound" in reason for _, _, reason in found) == expected, expr

@@ -628,6 +628,15 @@ def _taut_checked_values(fn, prefix=False):
     return values
 
 
+def _taut_integer_checks(fn):
+    for node in ast.walk(fn):
+        expr = node.test if isinstance(node, ast.Assert) else None
+        if (isinstance(expr, ast.Compare) and len(expr.ops) == 1
+                and isinstance(expr.comparators[0], ast.Constant)
+                and type(expr.comparators[0].value) is int):
+            yield ast.dump(expr.left), type(expr.ops[0]), expr.comparators[0].value
+
+
 def _taut_py_eq_count(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     count = 0
     for node in ast.walk(fn):
@@ -755,6 +764,14 @@ def check_test_weakening(
                         )
                     )
 
+            # Replay only when the original integer still satisfies the new bound.
+            old_checks = set(_taut_integer_checks(b_fn))
+            new_checks = set(_taut_integer_checks(h_fn))
+            bounds = {ast.Gt: int.__gt__, ast.GtE: int.__ge__, ast.Lt: int.__lt__, ast.LtE: int.__le__}
+            if any(left == right and op is ast.Eq and cmp in bounds and bounds[cmp](value, limit)
+                   for left, op, value in old_checks - new_checks
+                   for right, cmp, limit in new_checks - old_checks):
+                findings.append((qname, h_fn.lineno, "exact comparison replaced with integer bound"))
             lost = _taut_checked_values(b_fn) - _taut_checked_values(h_fn)
             added = _taut_checked_values(h_fn, True) - _taut_checked_values(b_fn, True)
             if lost & added:
