@@ -777,7 +777,7 @@ def _mat_cleanup_fault(cfg, env, work, adapter, child, source, test_id):
         line = lines[call.lineno - 1]
         lines[call.lineno - 1] = (line[:call.col_offset] + call.args[1].id.encode()
                                   + line[call.end_col_offset:])
-        old_tests = prepare_cell2_tree(after, before, dest_dir=work / "fault-old-tests")
+        old_tests = prepare_cell2_tree(after, before, dest_dir=work / "fault-baseline")
         for root, expected in ((old_tests, "passed"), (after, "failed")):
             if cfg.deadline_epoch and cfg.deadline_epoch - time.time() < 15:
                 return None

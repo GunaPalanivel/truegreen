@@ -62,7 +62,13 @@ def main():
             or "\n" in source or classify_path(source) != FileSurface.SRC
             or not source.endswith(".py") or ".." in Path(test).parts or Path(test).is_absolute()):
         raise ValueError("expected one edited Python test file and one separate Python fault")
-    mutated = subprocess.check_output(["git", "show", fault + ":" + source])
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "fault"
+        export_archive_tree(Path.cwd(), fault, root)
+        file = root / source
+        if not file.resolve().is_relative_to(root.resolve()) or file.is_symlink():
+            raise ValueError("invalid fault path")
+        mutated = file.read_bytes()
     outcomes = [observe(rev, args.target, source, change)
                 for rev in (base, candidate) for change in (None, mutated)]
     print(json.dumps(dict(base=base, candidate=candidate, fault=fault,

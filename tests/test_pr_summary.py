@@ -1,8 +1,17 @@
 """PR summary ownership and replay controls."""
 import runpy
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+
+
+def test_pr_summary_disabled_by_default():
+    path = Path(__file__).parents[1] / "scripts" / "pr_summary.py"
+    result = subprocess.run([sys.executable, "-I", str(path)], capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == result.stderr == b""
 
 
 def test_summary_reconciles_only_one_owned_comment():

@@ -3,8 +3,17 @@ import gzip
 import json
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 
 import pytest
+
+
+def test_publish_sarif_disabled_by_default():
+    path = Path(__file__).parents[1] / "scripts" / "publish_sarif.py"
+    result = subprocess.run([sys.executable, "-I", str(path)], capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == result.stderr == b""
 
 
 def test_sarif_requires_exact_merge_and_processed_analysis():
