@@ -134,6 +134,41 @@ def behavior_proof(report, repo, pr, base, head, path, blob, check_id):
 
 
 
+class StaleEvidence(ValueError):
+    """Only validated revision IDs and fixed messages may reach the terminal."""
+
+
+def verify_merge(repo, pr, base, head, tree):
+    root = f"repos/{repo}"
+    pull = github(f"{root}/pulls/{pr}")
+    require(pull["state"] == "open" and pull["head"]["repo"]["full_name"] == repo,
+            "closed PR or unsupported fork")
+
+    def compare(label, tested, live):
+        if not isinstance(live, str) or not re.fullmatch("[0-9a-f]{40}", live):
+            raise StaleEvidence(f"stale evidence: {label} unavailable. Wait for GitHub and retry.")
+        if tested != live:
+            raise StaleEvidence(f"stale evidence: {label} tested {tested}, current {live}. "
+                                "Require a new presubmit on the current merge.")
+
+    branch = quote(pull["base"]["ref"], safe="/")
+    tip = github(f"{root}/git/ref/heads/{branch}")["object"]["sha"]
+    compare("base", base, tip)
+    compare("PR base", base, pull["base"]["sha"])
+    compare("candidate", head, pull["head"]["sha"])
+    merge = github(f"{root}/git/ref/pull/{pr}/merge")["object"]["sha"]
+    require(re.fullmatch("[0-9a-f]{40}", merge), "invalid merge ref")
+    compare("merge ref", merge, pull.get("merge_commit_sha"))
+    commit = github(f"{root}/git/commits/{merge}")
+    compare("merge commit", merge, commit["sha"])
+    if len(commit["parents"]) != 2:
+        raise StaleEvidence("stale evidence: expected a two-parent GitHub merge.")
+    compare("first parent", base, commit["parents"][0]["sha"])
+    compare("second parent", head, commit["parents"][1]["sha"])
+    compare("merge tree", tree, commit["tree"]["sha"])
+    return pull
+
+
 def evidence(repo, pr, uid, attempt):
     require(re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo)
             and repo.split("/")[1] not in {".", ".."} and pr > 0 and attempt > 0,
@@ -190,10 +225,7 @@ def evidence(repo, pr, uid, attempt):
                 and check["head_sha"] == head and check["name"] == CHECK
                 and check["status"] == "completed" and external["trigger"] == "presubmit"
                 and external["run"] == run["name"], "stale presubmit")
-        pull = github(f"repos/{repo}/pulls/{pr}")
-        require(pull["state"] == "open" and pull["base"]["sha"] == base
-                and pull["head"]["sha"] == head and pull["head"]["repo"]["full_name"] == repo,
-                "stale PR or unsupported fork")
+        verify_merge(repo, pr, base, head, run["githubMergeTree"])
         return int(check["id"])
 
     path = workflow["checkFiles"]["maker-checker"]
@@ -231,7 +263,7 @@ def evidence(repo, pr, uid, attempt):
             f"The guest reported `{verdict}` for [this presubmit](https://github.com/{repo}/runs/{check_id}). "
             f"{scope}{omissions}\n\n"
             f"{proof}Base `{base}` | Candidate `{head}` | Tested merge `{merge}`\n\n"
-            f"Preset blob `{blob}` | Run `{uid}` | Attempt {attempt}. This summary grants no approval.")
+            f"Verified merge tree `{run['githubMergeTree']}` | Preset blob `{blob}` | Run `{uid}` | Attempt {attempt}. This summary grants no approval.")
     return body, current, report
 
 
@@ -276,5 +308,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except StaleEvidence as exc:
+        sys.exit(str(exc))
     except (KeyError, ValueError, TypeError, OSError, RecursionError, subprocess.SubprocessError):
         sys.exit("Summary unavailable. Check current evidence and comment state before retrying.")

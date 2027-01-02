@@ -30,6 +30,10 @@ python -I scripts/pr_summary.py --preview --repo "$OWNER_REPO" --pr "$PR" \
   --run "$RUN_UUID" --attempt "$ATTEMPT"
 ```
 
+The host checks the live target branch, PR revisions, GitHub merge ref, ordered parents and merged tree against the presubmit. Summary, SARIF and upgrade verification share this check. Keep `pr_summary.py` alongside the other scripts in the trusted checkout.
+
+If the host reports stale evidence, compare the tested and current revisions. A rerun can retain an older base. Require a fresh presubmit on the current merge before accepting evidence. Updating the candidate invalidates its exact approval. Never transfer approval based on matching trees. These checks reject stale evidence on the host and cannot refresh a provider run or alter branch protection.
+
 Review the candidate, tested merge and check link. Guest results are advisory. The script checks the job attempt, log digest, revisions and current GitHub check. It leaves missing omission counts unknown. It never changes approvals or check status.
 
 To publish with an authorized user account, replace `--preview` with `--publish --author-id "$EXPECTED_USER_ID"`. Use a single trusted publisher host per repository. The command creates a public conversation comment or updates the account's existing marked comment. An identical replay leaves the comment untouched. Duplicate owned comments stop publication. The local lock cannot serialize separate hosts. After an interrupted write, inspect the PR before retrying. Clear a stale lock in your home directory only after checking that no publisher is running.

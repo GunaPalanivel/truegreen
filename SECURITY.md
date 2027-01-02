@@ -55,7 +55,7 @@ Teams can delegate a record-only PR to GitHub review. **Enable this only after v
 2. During trusted setup, put one line such as `example/proof @reviewer` in `.chainguard/truegreen-record-review` on the protected base. Use the exact repository and reviewer spelling, one space and a final LF. The marker is a protected Check file. A candidate cannot enable the exception for itself.
 3. After the owner reviews the application commit, open a different PR that only adds or replaces the regular, non-executable approval JSON file. Leave off the request label. The record must name the configured reviewer and link to another PR in the configured repository.
 4. Expect `SKIPPED` with a warning on the record PR. The checker delegates this decision to GitHub. It grants no override. Before merging, independently verify the linked review, reviewer eligibility and exact application SHA. Require GitHub to block the record PR until its own review is complete.
-5. Rerun the application PR against the updated base. Check both merge parents and the current GitHub review state. A new candidate commit requires a new record.
+5. Require a fresh application presubmit against the updated base. [Verify the live merge](VERIFICATION.md#preview-a-pr-summary) before relying on a rerun. Check both merge parents and the current GitHub review state. A new candidate commit requires a new record.
 
 The independent GitHub review and mergeability sequence remains unverified on the proof fork.
 

@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -132,14 +133,11 @@ def verify(plan, generator, reviewer_id=None):
     require(hashlib.sha256(generator).hexdigest() == plan["generator_sha256"],
             "unreviewed generator")
 
-    def current():
-        pr = json.loads(read("gh", "api", f"repos/{repo}/pulls/{number}"))
-        require(pr["state"] == "open" and pr["base"]["ref"] == "main" and
-                pr["base"]["sha"] == base and pr["head"]["sha"] == head, "stale upgrade plan")
-        merge = pr["merge_commit_sha"]
-        commit = json.loads(read("gh", "api", f"repos/{repo}/git/commits/{merge}"))
-        require(commit["tree"]["sha"] == plan["tree"], "merge tree changed")
+    verify_merge = runpy.run_path(str(Path(__file__).with_name("pr_summary.py")))["verify_merge"]
 
+    def current():
+        pr = verify_merge(repo, number, base, head, plan["tree"])
+        require(pr["base"]["ref"] == "main", "stale upgrade plan")
         rules = json.loads(read("gh", "api", f"repos/{repo}/rules/branches/main"))
         checks = json.loads(read("gh", "api", f"repos/{repo}/commits/{head}/check-runs"
                                  f"?filter=latest&app_id={CHAINGUARD_APP}&check_name={quote(PRESUBMIT)}"))
