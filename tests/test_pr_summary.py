@@ -87,11 +87,21 @@ def test_preview_checks_hosted_run_and_refuses_stale_head(monkeypatch):
         counts = dict(envelope, type="summary", shown=1, total=1, truncated=False)
         return json.dumps(excerpt) + "\n" + json.dumps(counts)
 
-    pull = dict(state="open", base=dict(sha=base), head=dict(sha=head, repo=dict(full_name=repo)))
+    preview = "1" * 40
+    branch = dict(sha=base)
+    commit = dict(sha=preview, tree=dict(sha=tree), parents=[dict(sha=base), dict(sha=head)])
+    ref = dict(sha=preview)
+    pull = dict(state="open", merge_commit_sha=preview, base=dict(sha=base, ref="main"), head=dict(sha=head, repo=dict(full_name=repo)))
 
     def github(path):
         if "/contents/.chainguard/ci/truegreen.yaml?ref=" in path:
             return dict(sha="e"*40, type="file")
+        if path.endswith("/git/ref/heads/main"):
+            return dict(object=branch)
+        if path.endswith("/git/ref/pull/7/merge"):
+            return dict(object=ref)
+        if path.endswith("/git/commits/" + preview):
+            return commit
         if path.endswith("/pulls/7"):
             return pull
         check = dict(id=42, name=module["CHECK"], app=dict(id=module["APP"]), head_sha=head,
@@ -103,6 +113,20 @@ def test_preview_checks_hosted_run_and_refuses_stale_head(monkeypatch):
     body, current = summary(repo, 7, uid, 1)
     assert head in body and merge in body and "@owner" not in body
     assert "did not specify" in body
+    for obj, field, replacement in [
+        (commit["tree"], "sha", "2"*40),
+        (commit, "parents", list(reversed(commit["parents"]))),
+        (commit, "parents", commit["parents"][:1]),
+        (branch, "sha", "3"*40),
+        (ref, "sha", "4"*40),
+        (pull, "merge_commit_sha", None),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setitem(obj, field, replacement)
+            with pytest.raises(ValueError, match="stale"):
+                current()
+            with pytest.raises(ValueError, match="stale"):
+                summary(repo, 7, uid, 1)
     for target, field, value in [(report, "verdict", "PASS"), (report, "verdict", "UNKNOWN"),
                                  (report, "head_rev", head), (report, "exit_code", 0),
                                  (envelope, "attempt", 2), (envelope, "log_digest", "other")]:

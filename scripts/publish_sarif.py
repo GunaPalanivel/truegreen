@@ -91,6 +91,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except host["StaleEvidence"] as exc:
+        sys.exit(str(exc))
     except (KeyError, ValueError, AttributeError, TypeError, OSError, RecursionError,
             subprocess.SubprocessError) as exc:
         if type(exc) is ValueError and str(exc).startswith("GitHub merge differs"):
